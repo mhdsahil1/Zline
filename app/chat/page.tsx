@@ -891,6 +891,31 @@ export default function ChatPage() {
         }
 
         setChats(data);
+
+        // Keep selectedChat request/status metadata synchronized with server truth
+        const currentActive = selectedChatRef.current;
+        if (currentActive && !currentActive.isAi) {
+          const matched = data.find((c: any) =>
+            (currentActive._id && String(c._id) === String(currentActive._id)) ||
+            (!c.isGroup && !currentActive.isGroup && currentActive.otherUser?._id && String(c.otherUser?._id || "") === String(currentActive.otherUser._id))
+          );
+          if (matched) {
+            setSelectedChat((prev: any) =>
+              prev && !prev.isAi
+                ? {
+                    ...prev,
+                    _id: matched._id,
+                    status: matched.status,
+                    requestedBy: matched.requestedBy,
+                    isRequest: matched.isRequest,
+                    isPendingSender: matched.isPendingSender,
+                    pinnedMessages: matched.pinnedMessages ?? prev.pinnedMessages,
+                    disappearingTimer: matched.disappearingTimer ?? prev.disappearingTimer,
+                  }
+                : prev
+            );
+          }
+        }
       }
     } catch {
       console.error("Failed to fetch chats");
@@ -956,6 +981,7 @@ export default function ChatPage() {
       }
 
       const newStatus = action === "accept" ? "accepted" : "declined";
+      setMediaError(null);
       setSelectedChat((prev: any) =>
         prev && String(prev._id) === String(chatId)
           ? { ...prev, status: newStatus, isRequest: false, isPendingSender: false }
@@ -998,7 +1024,7 @@ export default function ChatPage() {
     if (existing) {
       setSelectedChat(existing);
     } else {
-      // Create a temporary chat object
+      // Temporary placeholder until fetchMessages/POST resolves authoritative DB chat state
       setSelectedChat({
         _id: null,
         isGroup: false,
@@ -1008,12 +1034,13 @@ export default function ChatPage() {
         otherUser: user,
         latestMessage: null,
         unreadCount: 0,
-        status: "pending",
-        requestedBy: session?.user?.id,
-        isPendingSender: true,
+        status: null,
+        requestedBy: null,
+        isPendingSender: false,
         isRequest: false,
       });
     }
+    setMediaError(null);
     setMobileView("chat");
     setSearchMode(false);
     setSearchQuery("");
@@ -1124,19 +1151,29 @@ export default function ChatPage() {
         (!Array.isArray(payload) && payload.serverTime) || new Date().toISOString();
 
       if (!Array.isArray(payload) && payload.chatMeta) {
+        const meta = payload.chatMeta;
         setSelectedChat((prev: any) => {
           if (!prev) return prev;
           const prevId = String(prev._id || "");
-          const metaId = String(payload.chatMeta._id || "");
+          const metaId = String(meta._id || "");
           if (prevId && metaId && prevId !== metaId) return prev;
           return {
             ...prev,
-            _id: prev._id || payload.chatMeta._id,
-            pinnedMessages: payload.chatMeta.pinnedMessages ?? prev.pinnedMessages,
-            disappearingTimer: payload.chatMeta.disappearingTimer ?? prev.disappearingTimer,
-            status: payload.chatMeta.status ?? prev.status,
+            _id: prev._id || meta._id,
+            pinnedMessages: meta.pinnedMessages ?? prev.pinnedMessages,
+            disappearingTimer: meta.disappearingTimer ?? prev.disappearingTimer,
+            status: meta.status ?? prev.status,
+            requestedBy: meta.requestedBy !== undefined ? meta.requestedBy : prev.requestedBy,
+            isRequest: typeof meta.isRequest === "boolean" ? meta.isRequest : prev.isRequest,
+            isPendingSender:
+              typeof meta.isPendingSender === "boolean" ? meta.isPendingSender : prev.isPendingSender,
           };
         });
+
+        // Ensure an existing chat discovered via search also appears in the sidebar chat list
+        if (!chatId && meta._id) {
+          fetchChatsRef.current();
+        }
       }
 
       scrollToBottom();
@@ -2543,7 +2580,21 @@ Keep it concise, professional, and directly useful.`;
         if (initRes.ok) {
           const ensuredChat = await initRes.json();
           resolvedChatId = ensuredChat._id;
-          setSelectedChat((prev: any) => (prev ? { ...prev, _id: resolvedChatId } : prev));
+          const ensuredReqBy = ensuredChat.requestedBy ? extractEntityId(ensuredChat.requestedBy) : session.user.id;
+          const ensuredStatus = ensuredChat.status || "pending";
+          const myUid = String(session.user.id || "");
+          setSelectedChat((prev: any) =>
+            prev
+              ? {
+                  ...prev,
+                  _id: resolvedChatId,
+                  status: ensuredStatus,
+                  requestedBy: ensuredReqBy,
+                  isRequest: !ensuredChat.isGroup && ensuredStatus === "pending" && ensuredReqBy !== myUid,
+                  isPendingSender: !ensuredChat.isGroup && ensuredStatus === "pending" && ensuredReqBy === myUid,
+                }
+              : prev
+          );
         }
       }
 
@@ -2612,7 +2663,21 @@ Keep it concise, professional, and directly useful.`;
               const ensuredChat = await initRes.json();
               resolvedChatId = ensuredChat._id;
               body.chatId = resolvedChatId;
-              setSelectedChat((prev: any) => (prev ? { ...prev, _id: resolvedChatId } : prev));
+              const ensuredReqBy = ensuredChat.requestedBy ? extractEntityId(ensuredChat.requestedBy) : session?.user?.id;
+              const ensuredStatus = ensuredChat.status || "pending";
+              const myUid = String(session?.user?.id || "");
+              setSelectedChat((prev: any) =>
+                prev
+                  ? {
+                      ...prev,
+                      _id: resolvedChatId,
+                      status: ensuredStatus,
+                      requestedBy: ensuredReqBy,
+                      isRequest: !ensuredChat.isGroup && ensuredStatus === "pending" && ensuredReqBy !== myUid,
+                      isPendingSender: !ensuredChat.isGroup && ensuredStatus === "pending" && ensuredReqBy === myUid,
+                    }
+                  : prev
+              );
 
               const keysRes = await fetch(
                 `/api/devices/keys?userIds=${selectedChat.otherUser._id}&chatId=${resolvedChatId}`
@@ -2805,6 +2870,10 @@ Keep it concise, professional, and directly useful.`;
                 type: previewType,
               },
               unreadCount: 0,
+              status: selectedChat.status || "pending",
+              requestedBy: selectedChat.requestedBy || session?.user?.id,
+              isPendingSender: (selectedChat.status || "pending") === "pending" && (!selectedChat.requestedBy || String(extractEntityId(selectedChat.requestedBy)) === String(session?.user?.id || "")),
+              isRequest: false,
               updatedAt: msgCreatedAt,
             },
             ...prev,
@@ -5569,7 +5638,12 @@ Keep it concise, professional, and directly useful.`;
                 <div className="bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300 text-xs rounded-2xl p-4 text-center">
                   This chat request was declined. You cannot send messages in this conversation.
                 </div>
-              ) : !selectedChat.isGroup && selectedChat.status === "pending" && selectedChat.requestedBy?.toString() !== session?.user?.id && selectedChat.isPendingSender !== true ? (
+              ) : !selectedChat.isGroup &&
+                selectedChat.status === "pending" &&
+                (selectedChat.isRequest === true ||
+                  (Boolean(selectedChat._id) &&
+                    String(extractEntityId(selectedChat.requestedBy) || "") !==
+                      String(session?.user?.id || ""))) ? (
                 /* Recipient Chat Request Banner (v4.0 privacy) */
                 <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-2xl p-4 text-center space-y-3">
                   <div>

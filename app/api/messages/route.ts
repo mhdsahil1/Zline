@@ -254,6 +254,9 @@ export async function GET(req: Request) {
       }
     }
 
+    const requestedById = chat.requestedBy ? chat.requestedBy.toString() : null;
+    const chatStatus = chat.status || "accepted";
+
     return NextResponse.json(
       {
         messages,
@@ -265,7 +268,10 @@ export async function GET(req: Request) {
           isGroup: Boolean(chat.isGroup),
           pinnedMessages: chat.pinnedMessages || [],
           disappearingTimer: chat.disappearingTimer,
-          status: chat.status || "accepted",
+          status: chatStatus,
+          requestedBy: requestedById,
+          isRequest: !chat.isGroup && chatStatus === "pending" && requestedById !== session.user.id,
+          isPendingSender: !chat.isGroup && chatStatus === "pending" && requestedById === session.user.id,
           updatedAt: chat.updatedAt,
         },
       },
