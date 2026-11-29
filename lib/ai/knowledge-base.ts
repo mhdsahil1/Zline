@@ -214,11 +214,11 @@ export const ZLINE_KNOWLEDGE_BASE: KnowledgeArticle[] = [
       "How do I change the theme in Zline?",
       "Is dark mode supported?"
     ],
-    summary: "Toggle between Dark and Light mode using the animated circular theme button with native View Transitions API support.",
-    content: `Zline offers refined Dark and Light themes:
-• Quick Switch: Click the Sun/Moon theme toggle button in the sidebar or chat header.
-• Smooth Animation: Uses the modern browser View Transitions API to radiate the new theme outward in an expanding circular wave from the button.
-• Deep Dark Mode: Calibrated for OLED screens and low-light environments with optimal contrast and reduced eye strain.
+    summary: "Switch between Light, Dark, Complete Dark (#000000), and System themes with smooth transitions.",
+    content: `Zline offers refined Light, Dark, Complete Dark (Midnight Black), and System themes:
+• Quick Switch: Use the Theme selector in your Profile dropdown or Settings → Appearance.
+• Complete Dark Theme: Switches the entire app to pure pitch-black (#000000) surfaces for OLED displays and maximum contrast.
+• Smooth Animation: Uses the modern browser View Transitions API to radiate theme changes outward in an expanding circular wave.
 • Appearance Settings: Customize themes and appearance preferences anytime under Settings → Appearance.`
   },
   {

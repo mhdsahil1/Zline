@@ -4,8 +4,18 @@ import GoogleProvider from "next-auth/providers/google";
 import bcrypt from "bcryptjs";
 import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
+import { Device } from "@/lib/models/Device";
 import { DevicePairing } from "@/lib/models/DevicePairing";
 import { normalizeEmail } from "@/lib/normalizeEmail";
+import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
+import {
+  isValidDeviceId,
+  isValidObjectId,
+  isValidPairingId,
+  requireNextAuthSecret,
+  timingSafeEqualStrings,
+  verifyHmacDomain,
+} from "@/lib/security";
 import crypto from "crypto";
 
 export const authOptions: NextAuthOptions = {
@@ -69,6 +79,7 @@ export const authOptions: NextAuthOptions = {
           name: user.name,
           email: user.email,
           image: user.image,
+          username: user.username || null,
         };
       },
     }),
@@ -145,6 +156,9 @@ export const authOptions: NextAuthOptions = {
             console.log(`[AUTH:email-otp] Created new user ${user._id} for ${email.substring(0, 3)}***`);
           }
         } else {
+          if (user.deleted) {
+            throw new Error("This account has been deleted.");
+          }
           if (process.env.NODE_ENV === "development") {
             console.log(`[AUTH:email-otp] Found existing user ${user._id} for ${email.substring(0, 3)}***, providers: [${(user.authProviders ?? []).join(", ")}]`);
           }
@@ -169,6 +183,7 @@ export const authOptions: NextAuthOptions = {
           name: user.name,
           email: user.email,
           image: user.image,
+          username: user.username || null,
         };
       },
     }),
@@ -186,41 +201,83 @@ export const authOptions: NextAuthOptions = {
           throw new Error("Missing pairing credentials");
         }
 
-        const [tokenData, signature] = credentials.transferToken.split(".");
-        if (!tokenData || !signature) {
-          throw new Error("Invalid token format");
+        if (!isValidPairingId(credentials.pairingId)) {
+          throw new Error("Invalid pairing identifier");
         }
 
-        const [userId, deviceId, pairingId, timestampStr] = tokenData.split(":");
-        if (pairingId !== credentials.pairingId) {
+        const rateLimit = checkSlidingWindowRateLimit(
+          "device-pairing-auth",
+          credentials.pairingId,
+          10,
+          5 * 60 * 1000
+        );
+        if (!rateLimit.allowed) {
+          throw new Error("Too many pairing authentication attempts");
+        }
+
+        const dotParts = credentials.transferToken.split(".");
+        if (dotParts.length !== 2 || !dotParts[0] || !dotParts[1]) {
+          throw new Error("Invalid token format");
+        }
+        const [tokenData, signature] = dotParts;
+
+        const tokenParts = tokenData.split(":");
+        if (tokenParts.length !== 4) {
+          throw new Error("Invalid token payload");
+        }
+        const [userId, deviceId, pairingId, timestampStr] = tokenParts;
+
+        if (!isValidObjectId(userId) || !isValidDeviceId(deviceId) || pairingId !== credentials.pairingId) {
           throw new Error("Pairing identifier mismatch");
         }
 
+        if (!/^\d+$/.test(timestampStr)) {
+          throw new Error("Invalid pairing timestamp");
+        }
         const timestamp = parseInt(timestampStr, 10);
-        if (isNaN(timestamp) || Date.now() - timestamp > 5 * 60 * 1000) {
+        const nowMs = Date.now();
+        if (!Number.isFinite(timestamp) || nowMs - timestamp > 5 * 60 * 1000 || timestamp - nowMs > 30 * 1000) {
           throw new Error("Pairing token has expired");
         }
 
-        const secret = process.env.NEXTAUTH_SECRET || "zline_e2ee_secret_key_v3";
-        const expectedSignature = crypto
-          .createHmac("sha256", secret)
-          .update(tokenData)
-          .digest("hex");
-
-        if (signature.length !== expectedSignature.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expectedSignature))) {
+        const secret = requireNextAuthSecret();
+        if (!verifyHmacDomain(secret, "device-pairing", tokenData, signature)) {
           throw new Error("Cryptographic signature verification failed");
         }
 
         await connectDB();
 
-        const pairing = await DevicePairing.findOne({
-          pairingId,
-          targetDeviceId: deviceId,
-          status: "approved",
-        });
+        // Atomically consume the approved pairing session so transferToken is strictly single-use
+        const pairing = await DevicePairing.findOneAndUpdate(
+          {
+            pairingId,
+            targetDeviceId: deviceId,
+            approvedByUserId: userId,
+            status: "approved",
+            expiresAt: { $gt: new Date() },
+          },
+          {
+            $set: {
+              status: "consumed",
+              consumedAt: new Date(),
+              transferToken: undefined,
+            },
+          },
+          { new: true }
+        );
 
-        if (!pairing || !pairing.approvedByUserId || pairing.approvedByUserId.toString() !== userId) {
-          throw new Error("Pairing session is not approved by this user");
+        if (!pairing) {
+          throw new Error("Pairing session is invalid, expired, or already used");
+        }
+
+        const activeDevice = await Device.exists({
+          deviceId,
+          userId,
+          isVerified: true,
+          isRevoked: false,
+        });
+        if (!activeDevice) {
+          throw new Error("Paired device is not active or has been revoked");
         }
 
         const user = await User.findById(userId);
@@ -233,6 +290,7 @@ export const authOptions: NextAuthOptions = {
           name: user.name,
           email: user.email,
           image: user.image,
+          username: user.username || null,
         };
       },
     }),
@@ -317,8 +375,10 @@ export const authOptions: NextAuthOptions = {
       if (trigger === "update" && session) {
         if (session.image) token.picture = session.image;
         if (session.name) token.name = session.name;
+        if (session.username !== undefined) token.username = session.username;
         if (session.user?.image) token.picture = session.user.image;
         if (session.user?.name) token.name = session.user.name;
+        if (session.user?.username !== undefined) token.username = session.user.username;
       }
 
       if (account?.provider === "google") {
@@ -337,12 +397,33 @@ export const authOptions: NextAuthOptions = {
           token.id = dbUser._id.toString();
           token.name = dbUser.name;
           token.picture = dbUser.image;
+          token.username = dbUser.username || null;
         }
       } else if (user) {
         // For credentials and email-otp providers
         token.id = user.id;
         token.name = user.name;
         token.picture = user.image;
+        token.username = (user as any).username || null;
+      }
+
+      // Always synchronize latest username and profile data from database if missing or updated
+      if (token.id && (!token.username || trigger === "update")) {
+        try {
+          await connectDB();
+          const dbUser = await User.findById(token.id).select("username name image deleted");
+          if (dbUser) {
+            if (dbUser.deleted) {
+              token.id = undefined;
+              return token;
+            }
+            token.username = dbUser.username || null;
+            if (dbUser.name) token.name = dbUser.name;
+            if (dbUser.image) token.picture = dbUser.image;
+          }
+        } catch (err) {
+          console.error("[AUTH] Error synchronizing token with database:", err);
+        }
       }
       return token;
     },
@@ -352,6 +433,7 @@ export const authOptions: NextAuthOptions = {
         session.user.id = token.id as string;
         session.user.image = (token.picture as string) || session.user.image || null;
         if (token.name) session.user.name = token.name as string;
+        session.user.username = (token.username as string) || null;
       }
       return session;
     },
@@ -381,7 +463,7 @@ const OTP_TOKEN_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export function createOtpVerificationToken(email: string): string {
   const timestamp = Date.now().toString();
   const data = `${email}:${timestamp}`;
-  const secret = process.env.NEXTAUTH_SECRET!;
+  const secret = requireNextAuthSecret();
   const signature = crypto
     .createHmac("sha256", secret)
     .update(data)
@@ -395,29 +477,28 @@ export function createOtpVerificationToken(email: string): string {
  */
 function verifyOtpToken(email: string, token: string): boolean {
   try {
-    const [timestampStr, signature] = token.split(".");
-    if (!timestampStr || !signature) return false;
+    const parts = token.split(".");
+    if (parts.length !== 2) return false;
+    const [timestampStr, signature] = parts;
+    if (!timestampStr || !signature || !/^\d+$/.test(timestampStr)) return false;
 
     const timestamp = parseInt(timestampStr, 10);
-    if (isNaN(timestamp)) return false;
+    const now = Date.now();
+    if (!Number.isFinite(timestamp)) return false;
 
-    // Check expiry
-    if (Date.now() - timestamp > OTP_TOKEN_TTL_MS) return false;
+    // Check expiry and reject far-future timestamps
+    if (now - timestamp > OTP_TOKEN_TTL_MS || timestamp - now > 30 * 1000) return false;
 
     // Verify signature
     const data = `${email}:${timestampStr}`;
-    const secret = process.env.NEXTAUTH_SECRET!;
+    const secret = requireNextAuthSecret();
     const expectedSignature = crypto
       .createHmac("sha256", secret)
       .update(data)
       .digest("hex");
 
     // Timing-safe comparison
-    if (signature.length !== expectedSignature.length) return false;
-    return crypto.timingSafeEqual(
-      Buffer.from(signature),
-      Buffer.from(expectedSignature)
-    );
+    return timingSafeEqualStrings(signature, expectedSignature);
   } catch {
     return false;
   }

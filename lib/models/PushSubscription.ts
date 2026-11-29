@@ -13,7 +13,7 @@ export interface IPushSubscription extends Document {
 
 const pushSubscriptionSchema = new Schema<IPushSubscription>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true, index: true },
     endpoint: { type: String, required: true, unique: true },
     keys: {
       p256dh: { type: String, required: true },

@@ -1,14 +1,16 @@
-import { NextResponse } from "next/dist/server/web/spec-extension/response";
+import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Device } from "@/lib/models/Device";
+import { User } from "@/lib/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
-import { computeFingerprint } from "@/lib/crypto";
+import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
+import { isValidDeviceId, normalizeDeviceType, validatePublicRsaJwk } from "@/lib/security";
 
 export const dynamic = "force-dynamic";
 
 // GET /api/devices - List all registered devices for current user
-export async function GET(req: Request) {
+export async function GET() {
   try {
     const session = await getServerSession(authOptions);
     if (!session?.user?.id) {
@@ -36,20 +38,47 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
-    const { deviceId, deviceName, deviceType, publicKey, fingerprint } = body;
+    const rateLimit = checkSlidingWindowRateLimit("devices-write", session.user.id, 20, 10 * 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many device requests" }, { status: 429 });
+    }
 
-    if (!deviceId || !deviceName || !publicKey) {
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ message: "Invalid JSON payload" }, { status: 400 });
+    }
+
+    const { deviceId, deviceName, deviceType, publicKey } = body;
+
+    if (!isValidDeviceId(deviceId)) {
+      return NextResponse.json({ message: "Invalid deviceId format" }, { status: 400 });
+    }
+
+    const cleanedDeviceName = typeof deviceName === "string" ? deviceName.trim() : "";
+    if (!cleanedDeviceName || cleanedDeviceName.length > 100) {
       return NextResponse.json(
-        { message: "deviceId, deviceName, and publicKey are required" },
+        { message: "deviceName must be between 1 and 100 characters" },
         { status: 400 }
       );
     }
 
-    // Server-side verification of cryptographic fingerprint
-    const verifiedFingerprint = await computeFingerprint(publicKey);
+    const normalizedType = deviceType === undefined ? "browser" : normalizeDeviceType(deviceType);
+    if (!normalizedType) {
+      return NextResponse.json({ message: "Invalid deviceType" }, { status: 400 });
+    }
+
+    // Validate RSA public JWK and recompute fingerprint server-side
+    const keyValidation = await validatePublicRsaJwk(publicKey);
+    if (!keyValidation.valid) {
+      return NextResponse.json({ message: keyValidation.error }, { status: 400 });
+    }
 
     await connectDB();
+
+    const user = await User.findById(session.user.id).select("deleted").lean();
+    if (!user || user.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
 
     // Check if device is already registered
     const existing = await Device.findOne({ deviceId });
@@ -69,18 +98,18 @@ export async function POST(req: Request) {
         );
       }
 
-      // Update existing device
-      existing.deviceName = deviceName || existing.deviceName;
-      existing.deviceType = deviceType || existing.deviceType;
-      existing.publicKey = publicKey;
-      existing.fingerprint = verifiedFingerprint;
+      // Update existing device metadata
+      existing.deviceName = cleanedDeviceName;
+      existing.deviceType = normalizedType;
+      existing.publicKey = keyValidation.jwkStr;
+      existing.fingerprint = keyValidation.fingerprint;
       existing.lastActiveAt = new Date();
       await existing.save();
 
       return NextResponse.json({ success: true, device: existing }, { status: 200 });
     }
 
-    // Check device count limit per account (e.g., maximum 10 active devices)
+    // Check device count limit per account (maximum 10 active devices)
     const activeCount = await Device.countDocuments({
       userId: session.user.id,
       isRevoked: false,
@@ -100,10 +129,10 @@ export async function POST(req: Request) {
     const newDevice = await Device.create({
       userId: session.user.id,
       deviceId,
-      deviceName,
-      deviceType: deviceType || "browser",
-      publicKey,
-      fingerprint: verifiedFingerprint,
+      deviceName: cleanedDeviceName,
+      deviceType: normalizedType,
+      publicKey: keyValidation.jwkStr,
+      fingerprint: keyValidation.fingerprint,
       isVerified: isFirstDevice,
       lastActiveAt: new Date(),
     });
@@ -123,11 +152,18 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const { deviceId, deviceName } = await req.json();
+    const rateLimit = checkSlidingWindowRateLimit("devices-write", session.user.id, 20, 10 * 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many device requests" }, { status: 429 });
+    }
 
-    if (!deviceId || !deviceName) {
+    const body = await req.json().catch(() => null);
+    const deviceId = body?.deviceId;
+    const deviceName = typeof body?.deviceName === "string" ? body.deviceName.trim() : "";
+
+    if (!isValidDeviceId(deviceId) || !deviceName || deviceName.length > 100) {
       return NextResponse.json(
-        { message: "deviceId and deviceName are required" },
+        { message: "Valid deviceId and deviceName (1-100 chars) are required" },
         { status: 400 }
       );
     }
@@ -139,7 +175,7 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ message: "Device not found" }, { status: 404 });
     }
 
-    device.deviceName = deviceName.trim();
+    device.deviceName = deviceName;
     await device.save();
 
     return NextResponse.json({ success: true, device }, { status: 200 });
@@ -157,17 +193,22 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const rateLimit = checkSlidingWindowRateLimit("devices-write", session.user.id, 20, 10 * 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many device requests" }, { status: 429 });
+    }
+
     const { searchParams } = new URL(req.url);
     const deviceIdParam = searchParams.get("deviceId");
     let deviceId = deviceIdParam;
 
     if (!deviceId) {
       const body = await req.json().catch(() => ({}));
-      deviceId = body.deviceId;
+      deviceId = body?.deviceId;
     }
 
-    if (!deviceId) {
-      return NextResponse.json({ message: "deviceId is required" }, { status: 400 });
+    if (!isValidDeviceId(deviceId)) {
+      return NextResponse.json({ message: "Valid deviceId is required" }, { status: 400 });
     }
 
     await connectDB();

@@ -1,12 +1,15 @@
-import { NextResponse } from "next/dist/server/web/spec-extension/response";
+import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
+import { Chat } from "@/lib/models/Chat";
 import { UserKey } from "@/lib/models/UserKey";
 import { Device } from "@/lib/models/Device";
-import { computeFingerprint } from "@/lib/crypto";
+import { User } from "@/lib/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
+import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
+import { isValidObjectId, validatePublicRsaJwk } from "@/lib/security";
 
-// GET: Fetch public key of a user
+// GET: Fetch public key of a user (requires shared chat membership unless querying self)
 export async function GET(req: Request) {
   try {
     const session = await getServerSession(authOptions);
@@ -14,14 +17,34 @@ export async function GET(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const rateLimit = checkSlidingWindowRateLimit("keys-get", session.user.id, 60, 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many requests" }, { status: 429 });
+    }
+
     const { searchParams } = new URL(req.url);
     const userId = searchParams.get("userId");
 
-    if (!userId) {
-      return NextResponse.json({ message: "userId is required" }, { status: 400 });
+    if (!isValidObjectId(userId)) {
+      return NextResponse.json({ message: "Valid userId is required" }, { status: 400 });
     }
 
     await connectDB();
+
+    if (userId !== session.user.id) {
+      const hasShared = await Chat.exists({
+        users: { $all: [session.user.id, userId] },
+        status: { $ne: "declined" },
+      });
+      if (!hasShared) {
+        return NextResponse.json({ message: "Access denied" }, { status: 403 });
+      }
+    }
+
+    const targetUser = await User.findById(userId).select("deleted").lean();
+    if (!targetUser || targetUser.deleted) {
+      return NextResponse.json({ message: "Public key not found" }, { status: 404 });
+    }
 
     const userKey = await UserKey.findOne({ userId });
     if (!userKey) {
@@ -46,37 +69,46 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const { publicKey } = await req.json();
+    const rateLimit = checkSlidingWindowRateLimit("keys-post", session.user.id, 20, 10 * 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many requests" }, { status: 429 });
+    }
 
-    if (!publicKey) {
-      return NextResponse.json({ message: "publicKey is required" }, { status: 400 });
+    const body = await req.json().catch(() => null);
+    const keyValidation = await validatePublicRsaJwk(body?.publicKey);
+    if (!keyValidation.valid) {
+      return NextResponse.json({ message: keyValidation.error }, { status: 400 });
     }
 
     await connectDB();
 
+    const user = await User.findById(session.user.id).select("deleted").lean();
+    if (!user || user.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
+
     await UserKey.findOneAndUpdate(
       { userId: session.user.id },
-      { userId: session.user.id, publicKey },
+      { userId: session.user.id, publicKey: keyValidation.jwkStr },
       { upsert: true, new: true }
     );
 
-    // Sync into Device collection if no active device exists for this key
-    const fingerprint = await computeFingerprint(publicKey);
-    const existingDevice = await Device.findOne({ userId: session.user.id, isRevoked: false });
-    if (!existingDevice) {
+    // Sync into Device collection if no device exists at all for this user
+    const anyExistingDevice = await Device.exists({ userId: session.user.id });
+    if (!anyExistingDevice) {
       await Device.create({
         userId: session.user.id,
         deviceId: `dev_primary_${session.user.id}`,
         deviceName: "Primary Device",
         deviceType: "browser",
-        publicKey,
-        fingerprint,
+        publicKey: keyValidation.jwkStr,
+        fingerprint: keyValidation.fingerprint,
         isVerified: true,
         lastActiveAt: new Date(),
       });
     }
 
-    return NextResponse.json({ success: true, fingerprint }, { status: 200 });
+    return NextResponse.json({ success: true, fingerprint: keyValidation.fingerprint }, { status: 200 });
   } catch (error) {
     console.error("Failed to save public key:", error);
     return NextResponse.json(

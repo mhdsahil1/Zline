@@ -8,7 +8,9 @@ import {
 import { signIn } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import {
+  clearLocalDevice,
   getOrCreateLocalDevice,
+  getStoredLocalDevice,
   saveLocalDevice,
   detectDeviceName,
   detectDeviceType,
@@ -60,6 +62,7 @@ export default function DevicePairingModal({
   const [approvedDeviceName, setApprovedDeviceName] = useState<string | null>(null);
 
   const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const challengeRef = useRef<string | null>(null);
 
   // Initialize pairing challenge for a new device
   const initPairingChallenge = async () => {
@@ -92,11 +95,15 @@ export default function DevicePairingModal({
       setQrCodeUrl(data.qrCodeDataUrl);
       setPairingId(data.pairingId);
       setChallenge(data.challenge);
+      challengeRef.current = data.challenge;
       setTimeLeft(300);
 
-      // Join pairing socket room if available
+      // Join pairing socket room if available (passes challenge proof)
       if (socket && socket.connected) {
-        socket.emit("join_pairing_room", data.pairingId);
+        socket.emit("join_pairing_room", {
+          pairingId: data.pairingId,
+          challenge: data.challenge,
+        });
       }
     } catch (err: any) {
       console.error("Pairing init error:", err);
@@ -108,36 +115,58 @@ export default function DevicePairingModal({
 
   // Start polling for pairing approval
   useEffect(() => {
-    if (!isOpen || activeTab !== "generate" || !pairingId || pairSuccess) {
+    if (!isOpen || activeTab !== "generate" || !pairingId || !challenge || pairSuccess) {
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
       return;
     }
 
+    const completePairedSignIn = async (data: {
+      transferToken: string;
+      approvedByUserId?: string;
+    }) => {
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+      setPairSuccess(true);
+
+      // Preserve the exact paired private key under the authenticated userId in IndexedDB
+      if (data.approvedByUserId) {
+        const unlinkedDev = await getStoredLocalDevice("unlinked_companion");
+        if (unlinkedDev) {
+          await saveLocalDevice(data.approvedByUserId, unlinkedDev);
+          await clearLocalDevice("unlinked_companion");
+        }
+      }
+
+      // Complete sign-in using NextAuth device-pairing credentials provider
+      const signInRes = await signIn("device-pairing", {
+        pairingId,
+        transferToken: data.transferToken,
+        redirect: false,
+      });
+
+      if (signInRes?.ok) {
+        setTimeout(() => {
+          onClose();
+          router.push("/chat");
+          router.refresh();
+        }, 1200);
+      } else {
+        setPairError("Failed to authenticate paired session.");
+      }
+    };
+
     const checkStatus = async () => {
       try {
-        const res = await fetch(`/api/devices/pair/status?pairingId=${pairingId}`);
+        const activeChallenge = challengeRef.current || challenge;
+        if (!activeChallenge) return;
+        const res = await fetch(`/api/devices/pair/status?pairingId=${encodeURIComponent(pairingId)}`, {
+          headers: {
+            "x-pairing-challenge": activeChallenge,
+          },
+        });
         if (res.ok) {
           const data = await res.json();
           if (data.status === "approved" && data.transferToken) {
-            if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
-            setPairSuccess(true);
-
-            // Complete sign-in using NextAuth device-pairing credentials provider
-            const signInRes = await signIn("device-pairing", {
-              pairingId,
-              transferToken: data.transferToken,
-              redirect: false,
-            });
-
-            if (signInRes?.ok) {
-              setTimeout(() => {
-                onClose();
-                router.push("/chat");
-                router.refresh();
-              }, 1200);
-            } else {
-              setPairError("Failed to authenticate paired session.");
-            }
+            await completePairedSignIn(data);
           } else if (data.status === "expired") {
             setPairError("Pairing session expired. Please refresh.");
             if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
@@ -153,7 +182,7 @@ export default function DevicePairingModal({
     return () => {
       if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
     };
-  }, [isOpen, activeTab, pairingId, pairSuccess, onClose, router]);
+  }, [isOpen, activeTab, pairingId, challenge, pairSuccess, onClose, router]);
 
   // Countdown timer for pairing expiration
   useEffect(() => {
@@ -171,24 +200,47 @@ export default function DevicePairingModal({
     return () => clearInterval(timer);
   }, [isOpen, activeTab, timeLeft, pairSuccess]);
 
-  // Listen on socket for instant pairing notification
+  // Listen on socket for instant pairing notification, then fetch transferToken securely over HTTPS
   useEffect(() => {
-    if (!socket || !pairingId) return;
+    if (!socket || !pairingId || !challenge) return;
 
     const handlePairingApproved = async (data: any) => {
-      if (data?.pairingId === pairingId && data?.transferToken) {
-        setPairSuccess(true);
-        const signInRes = await signIn("device-pairing", {
-          pairingId,
-          transferToken: data.transferToken,
-          redirect: false,
-        });
-        if (signInRes?.ok) {
-          setTimeout(() => {
-            onClose();
-            router.push("/chat");
-            router.refresh();
-          }, 1200);
+      if (data?.pairingId === pairingId) {
+        try {
+          const activeChallenge = challengeRef.current || challenge;
+          if (!activeChallenge) return;
+          const res = await fetch(`/api/devices/pair/status?pairingId=${encodeURIComponent(pairingId)}`, {
+            headers: {
+              "x-pairing-challenge": activeChallenge,
+            },
+          });
+          if (res.ok) {
+            const statusData = await res.json();
+            if (statusData.status === "approved" && statusData.transferToken) {
+              setPairSuccess(true);
+              if (statusData.approvedByUserId) {
+                const unlinkedDev = await getStoredLocalDevice("unlinked_companion");
+                if (unlinkedDev) {
+                  await saveLocalDevice(statusData.approvedByUserId, unlinkedDev);
+                  await clearLocalDevice("unlinked_companion");
+                }
+              }
+              const signInRes = await signIn("device-pairing", {
+                pairingId,
+                transferToken: statusData.transferToken,
+                redirect: false,
+              });
+              if (signInRes?.ok) {
+                setTimeout(() => {
+                  onClose();
+                  router.push("/chat");
+                  router.refresh();
+                }, 1200);
+              }
+            }
+          }
+        } catch (err) {
+          console.error("Instant pairing completion failed:", err);
         }
       }
     };
@@ -197,7 +249,7 @@ export default function DevicePairingModal({
     return () => {
       socket.off("pairing_approved", handlePairingApproved);
     };
-  }, [socket, pairingId, onClose, router]);
+  }, [socket, pairingId, challenge, onClose, router]);
 
   // Trigger init on open
   useEffect(() => {

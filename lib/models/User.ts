@@ -3,7 +3,7 @@ import mongoose, { Schema, Document, Model } from "mongoose";
 export interface IUserSettings {
   readReceipts: boolean;
   lastSeenVisible: boolean;
-  theme: "light" | "dark" | "system";
+  theme: "light" | "dark" | "midnight" | "system";
   notificationSound: boolean;
   notificationPreview: boolean;
 }
@@ -11,6 +11,7 @@ export interface IUserSettings {
 export interface IUser extends Document {
   name: string;
   email: string;
+  username?: string;
   password?: string;
   image?: string;
   emailVerified: boolean;
@@ -29,7 +30,7 @@ const userSettingsSchema = new Schema<IUserSettings>(
   {
     readReceipts: { type: Boolean, default: true },
     lastSeenVisible: { type: Boolean, default: true },
-    theme: { type: String, enum: ["light", "dark", "system"], default: "system" },
+    theme: { type: String, enum: ["light", "dark", "midnight", "system"], default: "system" },
     notificationSound: { type: Boolean, default: true },
     notificationPreview: { type: Boolean, default: true },
   },
@@ -40,6 +41,15 @@ const userSchema = new Schema<IUser>(
   {
     name: { type: String, required: true },
     email: { type: String, required: true, unique: true },
+    username: {
+      type: String,
+      unique: true,
+      sparse: true,
+      lowercase: true,
+      trim: true,
+      minlength: 3,
+      maxlength: 30,
+    },
     password: { type: String }, // optional for OAuth users
     image: { type: String },
     emailVerified: { type: Boolean, default: false },
@@ -53,5 +63,7 @@ const userSchema = new Schema<IUser>(
   },
   { timestamps: true }
 );
+
+userSchema.index({ username: 1 }, { unique: true, sparse: true, collation: { locale: "en", strength: 2 } });
 
 export const User: Model<IUser> = mongoose.models.User || mongoose.model<IUser>("User", userSchema);

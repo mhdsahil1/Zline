@@ -1,14 +1,21 @@
-import { NextResponse } from "next/dist/server/web/spec-extension/response";
+import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Message } from "@/lib/models/Message";
 import { Chat } from "@/lib/models/Chat";
 import { User } from "@/lib/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
+import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
+import { isValidDeviceId, isValidObjectId } from "@/lib/security";
 import mongoose from "mongoose";
 
 const MAX_CHAT_MEDIA_BYTES = 100 * 1024 * 1024; // 100MB per chat
-const MEDIA_EXPIRY_MS = 24 * 60 * 60 * 1000;    // 1 day in milliseconds
+const ALLOWED_MESSAGE_TYPES = ["text", "image", "file", "voice", "poll"] as const;
+type AllowedMessageType = (typeof ALLOWED_MESSAGE_TYPES)[number];
+
+function isAllowedMessageType(value: unknown): value is AllowedMessageType {
+  return typeof value === "string" && (ALLOWED_MESSAGE_TYPES as readonly string[]).includes(value);
+}
 
 export async function GET(req: Request) {
   try {
@@ -26,6 +33,10 @@ export async function GET(req: Request) {
         { message: "Receiver ID or Chat ID is required" },
         { status: 400 }
       );
+    }
+
+    if ((chatId && !isValidObjectId(chatId)) || (receiverId && !isValidObjectId(receiverId))) {
+      return NextResponse.json({ message: "Invalid identifier" }, { status: 400 });
     }
 
     await connectDB();
@@ -52,7 +63,7 @@ export async function GET(req: Request) {
         { expiresAt: { $gt: now } },
       ],
     })
-      .populate("sender", "name image")
+      .populate("sender", "name username image")
       .populate({
         path: "replyTo",
         select: "content sender type fileName",
@@ -105,7 +116,16 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
+    const rateLimit = checkSlidingWindowRateLimit("messages-post", session.user.id, 60, 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many messages sent. Slow down." }, { status: 429 });
+    }
+
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ message: "Invalid JSON payload" }, { status: 400 });
+    }
+
     const {
       receiverId,
       chatId,
@@ -132,8 +152,33 @@ export async function POST(req: Request) {
       );
     }
 
+    if ((chatId && !isValidObjectId(chatId)) || (receiverId && !isValidObjectId(receiverId))) {
+      return NextResponse.json({ message: "Invalid chatId or receiverId" }, { status: 400 });
+    }
+
+    if (replyTo && !isValidObjectId(replyTo)) {
+      return NextResponse.json({ message: "Invalid replyTo identifier" }, { status: 400 });
+    }
+
+    if (!isAllowedMessageType(type)) {
+      return NextResponse.json({ message: "Invalid message type" }, { status: 400 });
+    }
+    const validatedType: AllowedMessageType = type;
+
+    if (content !== undefined && (typeof content !== "string" || content.length > 65536)) {
+      return NextResponse.json({ message: "Invalid message content" }, { status: 400 });
+    }
+
+    if (senderDeviceId !== undefined && !isValidDeviceId(senderDeviceId)) {
+      return NextResponse.json({ message: "Invalid senderDeviceId" }, { status: 400 });
+    }
+
+    if (isEncrypted && (typeof iv !== "string" || iv.length < 8 || iv.length > 128)) {
+      return NextResponse.json({ message: "Invalid encryption metadata" }, { status: 400 });
+    }
+
     // For text messages, content is required
-    if (type === "text" && !content) {
+    if (validatedType === "text" && !content) {
       return NextResponse.json(
         { message: "Missing required fields" },
         { status: 400 }
@@ -141,7 +186,7 @@ export async function POST(req: Request) {
     }
 
     // For media messages, fileUrl is required
-    if (type !== "text" && !fileUrl) {
+    if (validatedType !== "text" && (!fileUrl || typeof fileUrl !== "string")) {
       return NextResponse.json(
         { message: "Missing file data" },
         { status: 400 }
@@ -149,6 +194,18 @@ export async function POST(req: Request) {
     }
 
     await connectDB();
+
+    const senderDoc = await User.findById(session.user.id).select("deleted").lean();
+    if (!senderDoc || senderDoc.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
+
+    if (receiverId && receiverId !== session.user.id) {
+      const targetUser = await User.findById(receiverId).select("deleted").lean();
+      if (!targetUser || targetUser.deleted) {
+        return NextResponse.json({ message: "Recipient unavailable" }, { status: 404 });
+      }
+    }
 
     // Find or create chat
     let chat;
@@ -170,7 +227,30 @@ export async function POST(req: Request) {
         chat = await Chat.create({
           users: [session.user.id, receiverId],
           isGroup: false,
+          status: "pending",
+          requestedBy: session.user.id,
         });
+      }
+    }
+
+    // Enforce Chat Request status & permissions for 1-to-1 chats
+    if (!chat.isGroup) {
+      const currentChatStatus = chat.status || "accepted";
+      if (currentChatStatus === "declined") {
+        return NextResponse.json(
+          { message: "This chat request was declined." },
+          { status: 403 }
+        );
+      }
+
+      if (currentChatStatus === "pending") {
+        const isRequester = chat.requestedBy?.toString() === session.user.id;
+        if (!isRequester) {
+          return NextResponse.json(
+            { message: "You must accept this chat request before replying." },
+            { status: 403 }
+          );
+        }
       }
     }
 
@@ -193,7 +273,7 @@ export async function POST(req: Request) {
     }
 
     // Enforce 100MB per-chat media cap
-    if (type !== "text" && fileSize) {
+    if (validatedType !== "text" && fileSize) {
       const mediaMessages = await Message.find({
         chat: chat._id,
         type: { $in: ["image", "file", "voice"] },
@@ -219,14 +299,14 @@ export async function POST(req: Request) {
 
     // Media messages expire at min(24h, clampedRetention) to protect storage
     const mediaRetention = Math.min(clampedRetention, 24 * 60 * 60);
-    const effectiveRetentionSeconds = type !== "text" ? mediaRetention : clampedRetention;
+    const effectiveRetentionSeconds = validatedType !== "text" ? mediaRetention : clampedRetention;
     const expiresAt = new Date(Date.now() + effectiveRetentionSeconds * 1000);
 
     const newMessage = await Message.create({
       chat: chat._id,
       sender: session.user.id,
       content: content || "",
-      type,
+      type: validatedType,
       fileUrl,
       fileName,
       fileSize,
@@ -243,7 +323,7 @@ export async function POST(req: Request) {
     });
 
     const populatedMessage = await Message.findById(newMessage._id)
-      .populate("sender", "name image")
+      .populate("sender", "name username image")
       .populate({
         path: "replyTo",
         select: "content sender type fileName",
@@ -253,25 +333,22 @@ export async function POST(req: Request) {
     chat.latestMessage = newMessage._id;
     await chat.save();
 
-    // Send push notifications to other participants asynchronously
-    const senderName = session.user.name || "Zline User";
-    const notificationTitle = chat.isGroup ? (chat.groupName || "Group Message") : senderName;
-    let notificationBody = content || "";
-    if (type === "image") notificationBody = "📷 Photo";
-    else if (type === "file") notificationBody = "📎 File: " + (fileName || "Attachment");
-    else if (type === "voice") notificationBody = "🎤 Voice message";
-    else if (type === "poll") notificationBody = "📊 Poll: " + (newMessage.poll?.question || "New poll");
-
+    // Send privacy-preserving push notifications to other participants asynchronously
     const usersToNotify = chat.users.filter((u: any) => u.toString() !== session.user!.id);
     if (usersToNotify.length > 0) {
-      import("@/lib/push").then(({ sendPushNotification }) => {
-        sendPushNotification(usersToNotify, {
-          title: notificationTitle,
-          body: notificationBody,
-          icon: "/Fevicon final.svg",
-          data: {
-            chatId: chat._id.toString(),
-          }
+      const senderName = session.user.name || "Zline User";
+      import("@/lib/push").then(({ dispatchSecurePushNotifications }) => {
+        dispatchSecurePushNotifications(usersToNotify, {
+          chatId: chat._id.toString(),
+          senderId: session.user!.id,
+          senderName,
+          isGroup: Boolean(chat.isGroup),
+          groupName: chat.groupName,
+          type: validatedType,
+          isEncrypted: Boolean(isEncrypted),
+          content: isEncrypted ? undefined : content,
+          fileName: isEncrypted ? undefined : fileName,
+          pollQuestion: isEncrypted ? undefined : newMessage.poll?.question,
         });
       }).catch(err => console.error("Web push dispatch error:", err));
     }
@@ -293,10 +370,15 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
+    const rateLimit = checkSlidingWindowRateLimit("messages-patch", session.user.id, 120, 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many status updates" }, { status: 429 });
+    }
+
     const { messageId, status } = await req.json();
 
-    if (!messageId || !status) {
-      return NextResponse.json({ message: "Missing required fields" }, { status: 400 });
+    if (!isValidObjectId(messageId) || !status) {
+      return NextResponse.json({ message: "Missing or invalid required fields" }, { status: 400 });
     }
 
     if (!["sent", "delivered", "seen"].includes(status)) {

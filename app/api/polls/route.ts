@@ -44,7 +44,22 @@ export async function POST(req: Request) {
     });
 
     if (!chat) {
-      chat = await Chat.create({ users: [session.user.id, receiverId], isGroup: false });
+      chat = await Chat.create({
+        users: [session.user.id, receiverId],
+        isGroup: false,
+        status: "pending",
+        requestedBy: session.user.id,
+      });
+    }
+
+    if (!chat.isGroup) {
+      const currentStatus = chat.status || "accepted";
+      if (currentStatus === "declined") {
+        return NextResponse.json({ message: "This chat request was declined." }, { status: 403 });
+      }
+      if (currentStatus === "pending" && chat.requestedBy?.toString() !== session.user.id) {
+        return NextResponse.json({ message: "You must accept this chat request before replying." }, { status: 403 });
+      }
     }
 
     const newMessage = await Message.create({

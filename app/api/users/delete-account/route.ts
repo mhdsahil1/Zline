@@ -6,6 +6,7 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { PushSubscription } from "@/lib/models/PushSubscription";
 import { UserKey } from "@/lib/models/UserKey";
+import { Device } from "@/lib/models/Device";
 import { StarredMessage } from "@/lib/models/StarredMessage";
 
 /**
@@ -123,8 +124,14 @@ export async function POST(req: Request) {
     // Push subscriptions — no more notifications for a deleted account
     await PushSubscription.deleteMany({ userId });
 
-    // Public encryption key — deleted users should not receive new encrypted messages
-    await UserKey.deleteMany({ userId });
+    // Public encryption keys & multi-device records — deleted users should not receive new encrypted messages
+    await Promise.all([
+      UserKey.deleteMany({ userId }),
+      Device.updateMany(
+        { userId, isRevoked: false },
+        { $set: { isRevoked: true, revokedAt: new Date() } }
+      ),
+    ]);
 
     // Starred messages — personal bookmarks, no longer needed
     await StarredMessage.deleteMany({ userId });

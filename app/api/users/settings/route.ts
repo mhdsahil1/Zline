@@ -14,7 +14,7 @@ export async function GET() {
 
     await connectDB();
 
-    const user = await User.findById(session.user.id).select("settings name email image authProviders");
+    const user = await User.findById(session.user.id).select("settings name email username image authProviders");
     if (!user) {
       return NextResponse.json({ message: "User not found" }, { status: 404 });
     }
@@ -22,6 +22,7 @@ export async function GET() {
     return NextResponse.json({
       name: user.name,
       email: user.email,
+      username: user.username || null,
       image: user.image,
       settings: user.settings,
       authProviders: user.authProviders,
@@ -55,7 +56,7 @@ export async function PATCH(req: Request) {
     for (const field of allowedFields) {
       if (field in body) {
         // Validate theme value
-        if (field === "theme" && !["light", "dark", "system"].includes(body[field])) {
+        if (field === "theme" && !["light", "dark", "midnight", "system"].includes(body[field])) {
           return NextResponse.json(
             { message: "Invalid theme value" },
             { status: 400 }

@@ -1,8 +1,10 @@
-import { NextResponse } from "next/dist/server/web/spec-extension/response";
+import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Chat } from "@/lib/models/Chat";
 import { Message } from "@/lib/models/Message";
 import { User } from "@/lib/models/User";
+import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
+import { isValidObjectId } from "@/lib/security";
 import mongoose from "mongoose";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
@@ -20,7 +22,7 @@ export async function GET() {
 
     // Find all chats the user is part of, sorted by latest activity
     const chats = await Chat.find({ users: userId })
-      .populate("users", "name email image isOnline lastSeen")
+      .populate("users", "name username image isOnline lastSeen")
       .populate({
         path: "latestMessage",
         select: "content sender createdAt type isEncrypted encAesKey encAesKeyForSender iv",
@@ -72,6 +74,10 @@ export async function GET() {
         latestMessage: chat.latestMessage,
         unreadCount: unreadMap.get(chat._id.toString()) || 0,
         disappearingTimer: chat.disappearingTimer || 7 * 24 * 60 * 60,
+        status: chat.status || "accepted",
+        requestedBy: chat.requestedBy,
+        isRequest: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() !== userId,
+        isPendingSender: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() === userId,
         updatedAt: chat.updatedAt,
       };
     });
@@ -86,6 +92,71 @@ export async function GET() {
   }
 }
 
+export async function POST(req: Request) {
+  try {
+    const session = await getServerSession(authOptions);
+    if (!session?.user?.id) {
+      return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateLimit = checkSlidingWindowRateLimit("chats-post", session.user.id, 30, 60 * 1000);
+    if (!rateLimit.allowed) {
+      return NextResponse.json({ message: "Too many requests" }, { status: 429 });
+    }
+
+    const body = await req.json().catch(() => null);
+    const receiverId = body?.receiverId;
+
+    if (!isValidObjectId(receiverId) || receiverId === session.user.id) {
+      return NextResponse.json({ message: "Valid receiverId is required" }, { status: 400 });
+    }
+
+    await connectDB();
+
+    const [sender, receiver] = await Promise.all([
+      User.findById(session.user.id).select("deleted blockedUsers").lean(),
+      User.findById(receiverId).select("deleted blockedUsers").lean(),
+    ]);
+
+    if (!sender || sender.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
+    if (!receiver || receiver.deleted) {
+      return NextResponse.json({ message: "Recipient not found" }, { status: 404 });
+    }
+    if (
+      sender.blockedUsers?.some((id: any) => id.toString() === receiverId) ||
+      receiver.blockedUsers?.some((id: any) => id.toString() === session.user!.id)
+    ) {
+      return NextResponse.json({ message: "Cannot initiate chat due to user block" }, { status: 403 });
+    }
+
+    let chat = await Chat.findOne({
+      isGroup: false,
+      users: { $all: [session.user.id, receiverId] },
+    }).lean();
+
+    if (chat) {
+      if (chat.status === "declined") {
+        return NextResponse.json({ message: "This chat request was declined." }, { status: 403 });
+      }
+      return NextResponse.json(chat, { status: 200 });
+    }
+
+    chat = await Chat.create({
+      users: [session.user.id, receiverId],
+      isGroup: false,
+      status: "pending",
+      requestedBy: session.user.id,
+    });
+
+    return NextResponse.json(chat, { status: 201 });
+  } catch (error) {
+    console.error("Failed to initiate chat:", error);
+    return NextResponse.json({ message: "Internal server error" }, { status: 500 });
+  }
+}
+
 export async function PATCH(req: Request) {
   try {
     const session = await getServerSession(authOptions);
@@ -93,10 +164,10 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await req.json();
-    const { chatId, disappearingTimer } = body;
+    const body = await req.json().catch(() => null);
+    const { chatId, disappearingTimer } = body || {};
 
-    if (!chatId || typeof disappearingTimer !== "number") {
+    if (!isValidObjectId(chatId) || typeof disappearingTimer !== "number") {
       return NextResponse.json({ message: "Invalid payload: chatId and disappearingTimer required" }, { status: 400 });
     }
 

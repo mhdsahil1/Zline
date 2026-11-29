@@ -4,6 +4,7 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { normalizeEmail } from "@/lib/normalizeEmail";
 import { checkIpRateLimit, checkEmailRateLimit } from "@/lib/rateLimit";
+import { isValidUsername, normalizeUsername } from "@/lib/username";
 
 export async function POST(req: Request) {
   try {
@@ -12,10 +13,20 @@ export async function POST(req: Request) {
     const email =
       typeof body.email === "string" ? normalizeEmail(body.email) : "";
     const password = typeof body.password === "string" ? body.password : "";
+    const rawUsername = typeof body.username === "string" ? body.username : "";
+    const username = normalizeUsername(rawUsername);
 
-    if (!name || !email || !password) {
+    if (!name || !email || !password || !username) {
       return NextResponse.json(
         { message: "Missing required fields" },
+        { status: 400 }
+      );
+    }
+
+    const usernameValidation = isValidUsername(username);
+    if (!usernameValidation.valid) {
+      return NextResponse.json(
+        { message: usernameValidation.error },
         { status: 400 }
       );
     }
@@ -46,10 +57,20 @@ export async function POST(req: Request) {
 
     await connectDB();
 
-    const existingUser = await User.findOne({ email });
-    if (existingUser) {
+    const existingEmail = await User.findOne({ email });
+    if (existingEmail) {
       return NextResponse.json(
-        { message: "User already exists" },
+        { message: "User with this email already exists" },
+        { status: 400 }
+      );
+    }
+
+    const existingUsername = await User.findOne({
+      username: { $regex: new RegExp(`^${username}$`, "i") },
+    });
+    if (existingUsername) {
+      return NextResponse.json(
+        { message: "Username is already taken" },
         { status: 400 }
       );
     }
@@ -61,6 +82,7 @@ export async function POST(req: Request) {
     await User.create({
       name,
       email,
+      username,
       password: hashedPassword,
       image,
       authProviders: ["credentials"],
