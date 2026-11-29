@@ -526,9 +526,8 @@ export default function ChatPage() {
     const setupE2EKeys = async () => {
       try {
         const dev = await getOrCreateLocalDevice(session.user.id);
-        setLocalDevice(dev);
 
-        // Register device with /api/devices
+        // Register & verify authenticated device with /api/devices before activating localDevice
         await fetch("/api/devices", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -548,6 +547,8 @@ export default function ChatPage() {
           body: JSON.stringify({ publicKey: dev.publicKeyJwk }),
         });
 
+        setLocalDevice(dev);
+
         if (socket && socket.connected) {
           socket.emit("join_device", { deviceId: dev.deviceId, userId: session.user.id });
         }
@@ -560,16 +561,19 @@ export default function ChatPage() {
     setupE2EKeys();
   }, [status, session?.user?.id, socket]);
 
-  // Fetch active device public keys for all recipients when selected chat changes or device list updates
-  const refreshRecipientKeys = useCallback(async (chatOverride?: any) => {
+  // Fetch active device public keys for all recipients when selected chat changes, device list updates, or sending
+  const refreshRecipientKeys = useCallback(async (
+    chatOverride?: any,
+    deviceIdOverride?: string
+  ): Promise<RecipientDeviceTarget[] | null> => {
     const targetChat = chatOverride !== undefined ? chatOverride : selectedChatRef.current;
     const myId = session?.user?.id;
-    const currentDevId = localDevice?.deviceId;
+    const currentDevId = deviceIdOverride || localDevice?.deviceId;
 
     if (!targetChat || targetChat.isAi || !myId || !targetChat._id) {
       setRecipientPublicKey(null);
       setTargetRecipientDevices([]);
-      return;
+      return null;
     }
 
     let targetUserIds: string[] = [];
@@ -584,12 +588,12 @@ export default function ChatPage() {
     if (targetUserIds.length === 0) {
       setRecipientPublicKey(null);
       setTargetRecipientDevices([]);
-      return;
+      return [];
     }
 
     try {
       const res = await fetch(`/api/devices/keys?userIds=${targetUserIds.join(",")}&chatId=${targetChat._id}`);
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const data = await res.json();
       if (data?.devices && Array.isArray(data.devices)) {
         const validTargets: RecipientDeviceTarget[] = data.devices
@@ -603,9 +607,12 @@ export default function ChatPage() {
 
         const firstOther = validTargets.find((d) => d.userId !== myId);
         setRecipientPublicKey(firstOther?.publicKey || null);
+        return validTargets;
       }
+      return null;
     } catch (err) {
       console.error("Error fetching device public keys:", err);
+      return null;
     }
   }, [session?.user?.id, localDevice?.deviceId]);
 
@@ -1066,7 +1073,7 @@ export default function ChatPage() {
 
   const flushOfflineOutboxRef = useRef<(forceImmediate?: boolean) => Promise<void>>(async () => {});
   const syncActiveChatRef = useRef<() => Promise<void>>(async () => {});
-  const refreshRecipientKeysRef = useRef<(chatOverride?: any) => Promise<void>>(async () => {});
+  const refreshRecipientKeysRef = useRef<(chatOverride?: any, deviceIdOverride?: string) => Promise<RecipientDeviceTarget[] | null>>(async () => null);
   const hasSocketConnectedOnceRef = useRef<boolean>(false);
 
   useEffect(() => {
@@ -2598,22 +2605,13 @@ Keep it concise, professional, and directly useful.`;
         }
       }
 
-      if (resolvedChatId && effectiveRecipientDevices.length === 0) {
-        const keysRes = await fetch(
-          `/api/devices/keys?userIds=${selectedChat.otherUser._id}&chatId=${resolvedChatId}`
+      if (resolvedChatId && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        const freshTargets = await refreshRecipientKeys(
+          { ...selectedChat, _id: resolvedChatId },
+          senderDev.deviceId
         );
-        if (keysRes.ok) {
-          const keysData = await keysRes.json();
-          if (Array.isArray(keysData?.devices)) {
-            effectiveRecipientDevices = keysData.devices
-              .filter((d: any) => d.deviceId !== senderDev.deviceId)
-              .map((d: any) => ({
-                deviceId: d.deviceId,
-                userId: typeof d.userId === "object" ? d.userId._id || d.userId : d.userId,
-                publicKey: d.publicKey,
-              }));
-            setTargetRecipientDevices(effectiveRecipientDevices);
-          }
+        if (freshTargets !== null) {
+          effectiveRecipientDevices = freshTargets;
         }
       }
     }
@@ -2678,27 +2676,21 @@ Keep it concise, professional, and directly useful.`;
                     }
                   : prev
               );
-
-              const keysRes = await fetch(
-                `/api/devices/keys?userIds=${selectedChat.otherUser._id}&chatId=${resolvedChatId}`
-              );
-              if (keysRes.ok) {
-                const keysData = await keysRes.json();
-                if (Array.isArray(keysData?.devices)) {
-                  effectiveRecipientDevices = keysData.devices
-                    .filter((d: any) => d.deviceId !== localDevice.deviceId)
-                    .map((d: any) => ({
-                      deviceId: d.deviceId,
-                      userId: typeof d.userId === "object" ? d.userId._id || d.userId : d.userId,
-                      publicKey: d.publicKey,
-                    }));
-                  setTargetRecipientDevices(effectiveRecipientDevices);
-                }
-              }
             }
           } catch (initErr) {
             console.error("Failed to initialize encrypted chat session:", initErr);
           }
+        }
+      }
+
+      // Refresh verified recipient device keys before encrypting so newly logged-in devices are always included
+      if (resolvedChatId && localDevice && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        const freshTargets = await refreshRecipientKeys(
+          { ...selectedChat, _id: resolvedChatId },
+          localDevice.deviceId
+        );
+        if (freshTargets !== null) {
+          effectiveRecipientDevices = freshTargets;
         }
       }
 

@@ -527,18 +527,17 @@ export async function decryptMultiRecipientMessage(
 ): Promise<string> {
   const subtle = getSubtleCrypto();
 
-  // 1. Locate key envelope for this device
+  // 1. Locate key envelope for this device (v3.0 multi-device messages)
   let wrappedKeyBase64: string | undefined;
+  const hasV3Envelopes = Array.isArray(keyEnvelopes) && keyEnvelopes.length > 0;
 
-  if (keyEnvelopes && keyEnvelopes.length > 0) {
+  if (hasV3Envelopes) {
     const envelope = keyEnvelopes.find((e) => e.deviceId === currentDeviceId);
     if (envelope) {
       wrappedKeyBase64 = envelope.encryptedKey;
     }
-  }
-
-  // 2. Legacy fallback if no modern envelope found
-  if (!wrappedKeyBase64 && legacyFallback) {
+  } else if (legacyFallback) {
+    // 2. Legacy v2.0 fallback ONLY when no v3.0 keyEnvelopes exist
     if (legacyFallback.isSender && legacyFallback.encAesKeyForSender) {
       wrappedKeyBase64 = legacyFallback.encAesKeyForSender;
     } else if (legacyFallback.encAesKey) {

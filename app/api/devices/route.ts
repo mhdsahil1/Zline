@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { connectDB } from "@/lib/db";
 import { Device } from "@/lib/models/Device";
+import { DevicePairing } from "@/lib/models/DevicePairing";
 import { User } from "@/lib/models/User";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
@@ -80,6 +81,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
     }
 
+    const pendingPairing = await DevicePairing.exists({
+      targetDeviceId: deviceId,
+      status: "pending",
+    });
+
     // Check if device is already registered
     const existing = await Device.findOne({ deviceId });
 
@@ -98,11 +104,14 @@ export async function POST(req: Request) {
         );
       }
 
-      // Update existing device metadata
+      // Update existing device metadata; authenticated direct sessions verify non-pairing devices
       existing.deviceName = cleanedDeviceName;
       existing.deviceType = normalizedType;
       existing.publicKey = keyValidation.jwkStr;
       existing.fingerprint = keyValidation.fingerprint;
+      if (!existing.isVerified && !pendingPairing) {
+        existing.isVerified = true;
+      }
       existing.lastActiveAt = new Date();
       await existing.save();
 
@@ -122,9 +131,8 @@ export async function POST(req: Request) {
       );
     }
 
-    // Determine verification: if this is the first device registered for user, mark verified automatically
-    const totalDevices = await Device.countDocuments({ userId: session.user.id });
-    const isFirstDevice = totalDevices === 0;
+    // Devices registered directly under an authenticated NextAuth session (non-pairing) are verified
+    const isVerifiedSessionDevice = !pendingPairing;
 
     const newDevice = await Device.create({
       userId: session.user.id,
@@ -133,7 +141,7 @@ export async function POST(req: Request) {
       deviceType: normalizedType,
       publicKey: keyValidation.jwkStr,
       fingerprint: keyValidation.fingerprint,
-      isVerified: isFirstDevice,
+      isVerified: isVerifiedSessionDevice,
       lastActiveAt: new Date(),
     });
 

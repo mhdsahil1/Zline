@@ -174,15 +174,14 @@ export async function unwrapMediaAesKey(
   }
 ): Promise<CryptoKey> {
   let wrappedKeyBase64: string | undefined;
+  const hasV3Envelopes = Array.isArray(keyEnvelopes) && keyEnvelopes.length > 0;
 
-  if (keyEnvelopes && keyEnvelopes.length > 0) {
+  if (hasV3Envelopes) {
     const match = keyEnvelopes.find((e) => e.deviceId === currentDeviceId);
     if (match) {
       wrappedKeyBase64 = match.encryptedKey;
     }
-  }
-
-  if (!wrappedKeyBase64 && legacyFallback) {
+  } else if (legacyFallback) {
     if (legacyFallback.isSender && legacyFallback.encAesKeyForSender) {
       wrappedKeyBase64 = legacyFallback.encAesKeyForSender;
     } else if (legacyFallback.encAesKey) {
