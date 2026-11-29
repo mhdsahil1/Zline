@@ -1,7 +1,9 @@
 @import "tailwindcss";
+@import "tw-animate-css";
 @source "../components";
 
 @custom-variant dark (&:where(.dark, .dark *));
+@custom-variant midnight (&:where(.midnight, .midnight *));
 
 :root {
   --background: #ffffff;
@@ -16,11 +18,33 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not(.light) {
+  :root:not(.light):not(.midnight) {
     --background: #121010;
     --foreground: #ededed;
     color-scheme: dark;
   }
+}
+
+html.dark.midnight {
+  --background: #000000;
+  --foreground: #ffffff;
+  color-scheme: dark;
+
+  /* Complete Dark (#000000) neutral pitch-black theme tokens */
+  --color-black: #000000;
+  --color-zinc-950: #000000;
+  --color-zinc-900: #050507;
+  --color-zinc-850: #0a0a0d;
+  --color-zinc-800: #111116;
+  --color-zinc-750: #18181f;
+  --color-zinc-700: #22222b;
+  --color-zinc-600: #3a3a45;
+  --color-zinc-500: #71717a;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-300: #d4d4d8;
+  --color-zinc-200: #e4e4e7;
+  --color-zinc-100: #f4f4f5;
+  --color-zinc-50: #fafafa;
 }
 
 @theme {
@@ -59,7 +83,7 @@
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
+  --font-sans: var(--font-inter);
   --font-mono: var(--font-geist-mono);
 }
 
@@ -104,4 +128,13 @@ body {
   position: sticky;
   bottom: 0;
   bottom: env(safe-area-inset-bottom, 0);
+}
+
+@keyframes kokonutui-typewriter-caret {
+  0%, 33.333% {
+    opacity: 1;
+  }
+  66.667%, 100% {
+    opacity: 0;
+  }
 }

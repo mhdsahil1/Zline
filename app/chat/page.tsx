@@ -11,7 +11,7 @@ import {
   Image as ImageIcon, Music, Film, Code2, Archive, File, Users,
   PhoneCall, PhoneMissed, PhoneIncoming, PhoneOutgoing, MessageSquare,
   Pin, Star, Settings, User, UserX, RotateCcw, Globe,
-  SlidersHorizontal, Type, Columns, Clock, Sparkles, Languages, Copy
+  SlidersHorizontal, Type, Columns, Clock, Sparkles, Languages, Copy, MoreVertical
 } from "lucide-react";
 import { format, isToday, isYesterday, formatDistanceToNow } from "date-fns";
 import CallModal from "@/components/CallModal";
@@ -25,18 +25,34 @@ import {
   type LocalDeviceIdentity,
   type RecipientDeviceTarget,
 } from "@/lib/crypto";
+import {
+  extractEntityId,
+  shouldAdvanceStatus,
+  pickHigherStatus,
+  mergeMessagesChronologically,
+} from "@/lib/messageSync";
+import {
+  generateClientMessageId,
+  enqueueOutboundMessage,
+  listPendingOutboundMessages,
+  markOutboundAttemptFailed,
+  removeOutboundMessage,
+  isRetryableHttpStatus,
+} from "@/lib/offlineQueue";
 
 // Import custom components for the 7 features
 import MessageActions from "@/components/MessageActions";
 import ReplyPreview from "@/components/ReplyPreview";
-import VoicePlayer from "@/components/VoicePlayer";
 import VoiceRecorder from "@/components/VoiceRecorder";
+import EncryptedMediaView from "@/components/EncryptedMediaView";
+import { encryptAndUploadMedia, decryptMessageMediaMetadata } from "@/lib/mediaClient";
 import ChatSearch from "@/components/ChatSearch";
 import PinnedMessages from "@/components/PinnedMessages";
 import StarredMessages from "@/components/StarredMessages";
 import SettingsPanel from "@/components/SettingsPanel";
 import UserAvatar from "@/components/UserAvatar";
 import AvatarModal from "@/components/AvatarModal";
+import UsernameModal from "@/components/UsernameModal";
 import SourceCitations from "@/components/SourceCitations";
 import ProfileDropdown, { type AccountTheme } from "@/components/ProfileDropdown";
 import { useTheme } from "@/components/ThemeProvider";
@@ -195,10 +211,10 @@ function FormattedAiContent({ content, fontSize = "md" }: { content: string; fon
 }
 
 export default function ChatPage() {
-  const { data: session, status } = useSession();
+  const { data: session, status, update: updateSession } = useSession();
   const { theme, resolvedTheme, setTheme } = useTheme();
   const router = useRouter();
-  const { socket } = useSocket();
+  const { socket, isConnected } = useSocket();
 
   // Register Service Worker and subscribe to Push notifications
   useEffect(() => {
@@ -298,6 +314,44 @@ export default function ChatPage() {
   const [isDragging, setIsDragging] = useState(false);
   const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
 
+  // Chat Request states & Username Onboarding (v4.0 privacy)
+  const [requestActionLoading, setRequestActionLoading] = useState(false);
+  const [showUsernamePrompt, setShowUsernamePrompt] = useState(false);
+  const [hasCheckedUsernameDb, setHasCheckedUsernameDb] = useState(false);
+
+  useEffect(() => {
+    if (status !== "authenticated" || !session?.user) return;
+
+    if (session.user.username) {
+      setShowUsernamePrompt(false);
+      setHasCheckedUsernameDb(true);
+      return;
+    }
+
+    if (!hasCheckedUsernameDb) {
+      fetch("/api/users/settings")
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          setHasCheckedUsernameDb(true);
+          if (data?.username) {
+            if (session?.user) {
+              session.user.username = data.username;
+            }
+            if (updateSession) {
+              updateSession({ username: data.username }).catch(() => {});
+            }
+            setShowUsernamePrompt(false);
+          } else {
+            setShowUsernamePrompt(true);
+          }
+        })
+        .catch(() => {
+          setHasCheckedUsernameDb(true);
+          setShowUsernamePrompt(true);
+        });
+    }
+  }, [status, session?.user, session?.user?.username, hasCheckedUsernameDb, updateSession]);
+
   // Group creation states
   const [showCreateGroupModal, setShowCreateGroupModal] = useState(false);
   const [groupNameInput, setGroupNameInput] = useState("");
@@ -309,6 +363,12 @@ export default function ChatPage() {
   const [recipientPublicKey, setRecipientPublicKey] = useState<string | null>(null);
   const [localDevice, setLocalDevice] = useState<LocalDeviceIdentity | null>(null);
   const [targetRecipientDevices, setTargetRecipientDevices] = useState<RecipientDeviceTarget[]>([]);
+
+  // Phase 2 Reliability, Pagination & Read Receipts states
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
+  const [nextMessagesCursor, setNextMessagesCursor] = useState<string | null>(null);
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState(false);
+  const [readReceiptsEnabled, setReadReceiptsEnabled] = useState(true);
 
   // New features states
   const [replyingTo, setReplyingTo] = useState<any | null>(null);
@@ -367,7 +427,14 @@ export default function ChatPage() {
     return "normal";
   });
   const [showSizeControls, setShowSizeControls] = useState(false);
+  const [showChatMenu, setShowChatMenu] = useState(false);
+  const [chatMenuView, setChatMenuView] = useState<"menu" | "sizing">("menu");
   const [isDesktop, setIsDesktop] = useState(true);
+
+  useEffect(() => {
+    setShowChatMenu(false);
+    setChatMenuView("menu");
+  }, [selectedChat?._id, selectedChat?.otherUser?._id]);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -493,28 +560,25 @@ export default function ChatPage() {
     setupE2EKeys();
   }, [status, session?.user?.id, socket]);
 
-  // Fetch active device public keys for all recipients when selected chat changes
-  useEffect(() => {
-    if (selectedChat?.isAi) {
+  // Fetch active device public keys for all recipients when selected chat changes or device list updates
+  const refreshRecipientKeys = useCallback(async (chatOverride?: any) => {
+    const targetChat = chatOverride !== undefined ? chatOverride : selectedChatRef.current;
+    const myId = session?.user?.id;
+    const currentDevId = localDevice?.deviceId;
+
+    if (!targetChat || targetChat.isAi || !myId || !targetChat._id) {
       setRecipientPublicKey(null);
       setTargetRecipientDevices([]);
       return;
     }
 
-    if (!selectedChat || !session?.user?.id) {
-      setRecipientPublicKey(null);
-      setTargetRecipientDevices([]);
-      return;
-    }
-
-    // Determine target user IDs
     let targetUserIds: string[] = [];
-    if (selectedChat.isGroup && Array.isArray(selectedChat.users)) {
-      targetUserIds = selectedChat.users
-        .map((u: any) => (typeof u === "object" ? u._id : u))
-        .filter((uid: string) => uid && uid !== session.user.id);
-    } else if (selectedChat.otherUser?._id) {
-      targetUserIds = [selectedChat.otherUser._id];
+    if (targetChat.isGroup && Array.isArray(targetChat.users)) {
+      targetUserIds = targetChat.users
+        .map((u: any) => extractEntityId(u))
+        .filter((uid: string) => uid && uid !== myId);
+    } else if (targetChat.otherUser?._id) {
+      targetUserIds = [String(targetChat.otherUser._id)];
     }
 
     if (targetUserIds.length === 0) {
@@ -523,32 +587,60 @@ export default function ChatPage() {
       return;
     }
 
-    fetch(`/api/devices/keys?userIds=${targetUserIds.join(",")}`)
-      .then((res) => (res.ok ? res.json() : null))
-      .then((data) => {
-        if (data?.devices && Array.isArray(data.devices)) {
-          const currentDevId = localDevice?.deviceId;
-          // Filter to only other devices (not current sender device)
-          const validTargets: RecipientDeviceTarget[] = data.devices
-            .filter((d: any) => d.deviceId !== currentDevId)
-            .map((d: any) => ({
-              deviceId: d.deviceId,
-              userId: typeof d.userId === "object" ? d.userId._id || d.userId : d.userId,
-              publicKey: d.publicKey,
-            }));
-          setTargetRecipientDevices(validTargets);
+    try {
+      const res = await fetch(`/api/devices/keys?userIds=${targetUserIds.join(",")}&chatId=${targetChat._id}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data?.devices && Array.isArray(data.devices)) {
+        const validTargets: RecipientDeviceTarget[] = data.devices
+          .filter((d: any) => d.deviceId !== currentDevId)
+          .map((d: any) => ({
+            deviceId: d.deviceId,
+            userId: extractEntityId(d.userId),
+            publicKey: d.publicKey,
+          }));
+        setTargetRecipientDevices(validTargets);
 
-          // For backwards compatibility indicator
-          const firstOther = validTargets.find((d) => d.userId !== session.user.id);
-          setRecipientPublicKey(firstOther?.publicKey || null);
-        }
-      })
-      .catch((err) => console.error("Error fetching device public keys:", err));
-  }, [
-    selectedChat,
-    session?.user?.id,
-    localDevice?.deviceId,
-  ]);
+        const firstOther = validTargets.find((d) => d.userId !== myId);
+        setRecipientPublicKey(firstOther?.publicKey || null);
+      }
+    } catch (err) {
+      console.error("Error fetching device public keys:", err);
+    }
+  }, [session?.user?.id, localDevice?.deviceId]);
+
+  useEffect(() => {
+    refreshRecipientKeys(selectedChat);
+  }, [selectedChat, refreshRecipientKeys]);
+
+  // Refresh device keys immediately when device_list_updated fires (Task 5 Multi-Device Sync)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const handleDevicesUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{ userId?: string } | undefined>;
+      const updatedUserId = customEvent.detail?.userId ? String(customEvent.detail.userId) : "";
+      const activeChat = selectedChatRef.current;
+      const myId = String(sessionRef.current?.user?.id || "");
+
+      if (!activeChat || activeChat.isAi) return;
+
+      const isSelfUpdate = !updatedUserId || updatedUserId === myId;
+      const isPeerInActiveChat = Boolean(
+        updatedUserId &&
+          (String(activeChat.otherUser?._id || "") === updatedUserId ||
+            (Array.isArray(activeChat.users) &&
+              activeChat.users.some((u: any) => extractEntityId(u) === updatedUserId)))
+      );
+
+      if (isSelfUpdate || isPeerInActiveChat) {
+        refreshRecipientKeys(activeChat);
+      }
+    };
+
+    window.addEventListener("zline:devices_updated", handleDevicesUpdated);
+    return () => window.removeEventListener("zline:devices_updated", handleDevicesUpdated);
+  }, [refreshRecipientKeys]);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -568,15 +660,37 @@ export default function ChatPage() {
     }
   }, []);
 
-  // Refs to always have the latest values inside stable socket listeners
+  // Refs to always have the latest values inside stable socket listeners & async sync tasks
   const selectedChatRef = useRef<any>(null);
   const sessionRef = useRef<any>(null);
   const fetchChatsRef = useRef<() => void>(() => {});
   const fetchCallsRef = useRef<() => void>(() => {});
+  const readReceiptsEnabledRef = useRef<boolean>(true);
+  const lastSyncAtRef = useRef<string | null>(null);
+  const hasMoreMessagesRef = useRef<boolean>(false);
+  const nextMessagesCursorRef = useRef<string | null>(null);
+  const loadingOlderRef = useRef<boolean>(false);
+  const wasSocketConnectedRef = useRef<boolean>(false);
+  const processingOutboxRef = useRef<boolean>(false);
+  const outboxTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (outboxTimerRef.current) {
+        clearTimeout(outboxTimerRef.current);
+      }
+    };
+  }, []);
 
   // Keep refs in sync with latest state/session
   useEffect(() => { selectedChatRef.current = selectedChat; }, [selectedChat]);
   useEffect(() => { sessionRef.current = session; }, [session]);
+  useEffect(() => { readReceiptsEnabledRef.current = readReceiptsEnabled; }, [readReceiptsEnabled]);
+  useEffect(() => { hasMoreMessagesRef.current = hasMoreMessages; }, [hasMoreMessages]);
+  useEffect(() => { nextMessagesCursorRef.current = nextMessagesCursor; }, [nextMessagesCursor]);
 
   // Auth redirect
   useEffect(() => {
@@ -593,8 +707,21 @@ export default function ChatPage() {
           return null;
         })
         .then((data) => {
-          if (data?.settings?.theme) {
-            setTheme(data.settings.theme);
+          if (data?.settings) {
+            if (data.settings.theme) {
+              setTheme(data.settings.theme);
+            }
+            const rr = data.settings.readReceipts !== false;
+            setReadReceiptsEnabled(rr);
+            readReceiptsEnabledRef.current = rr;
+          }
+          if (data?.username) {
+            if (session?.user) {
+              session.user.username = data.username;
+            }
+            if (updateSession && (!session?.user?.username || session.user.username !== data.username)) {
+              updateSession({ username: data.username }).catch(() => {});
+            }
           }
         })
         .catch((err) => console.error("Error fetching settings:", err));
@@ -637,6 +764,21 @@ export default function ChatPage() {
     }
   }, []);
 
+  // Keep readReceiptsEnabled live whenever settings update in SettingsPanel
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleSettingsUpdated = (event: Event) => {
+      const customEvent = event as CustomEvent<{ settings?: { readReceipts?: boolean; theme?: AccountTheme } } | undefined>;
+      const rr = customEvent.detail?.settings?.readReceipts;
+      if (typeof rr === "boolean") {
+        setReadReceiptsEnabled(rr);
+        readReceiptsEnabledRef.current = rr;
+      }
+    };
+    window.addEventListener("zline:settings_updated", handleSettingsUpdated);
+    return () => window.removeEventListener("zline:settings_updated", handleSettingsUpdated);
+  }, []);
+
   // Decrypts an array of messages using v3.0 Multi-Device E2EE
   const decryptMessagesArray = useCallback(async (msgs: any[]) => {
     if (typeof window === "undefined") return msgs;
@@ -649,35 +791,75 @@ export default function ChatPage() {
     }
     if (!device) return msgs;
 
+    const decryptSingleTarget = async (target: any) => {
+      if (!target || typeof target !== "object") {
+        return target;
+      }
+
+      let resolvedTarget = target;
+
+      if (
+        target.mediaEncrypted &&
+        target.mediaEncryptedMetadata &&
+        target.mediaMetadataIv &&
+        !target.fileName
+      ) {
+        try {
+          const mediaMeta = await decryptMessageMediaMetadata(
+            target,
+            device,
+            session.user.id
+          );
+          if (mediaMeta) {
+            resolvedTarget = {
+              ...resolvedTarget,
+              fileName: mediaMeta.fileName,
+              mediaMimeType: mediaMeta.mimeType,
+              fileSize: mediaMeta.originalSize || resolvedTarget.mediaSize || resolvedTarget.fileSize,
+            };
+          }
+        } catch {
+          // Handled inside EncryptedMediaView if envelope missing
+        }
+      }
+
+      if (!resolvedTarget.isEncrypted || !resolvedTarget.iv || !resolvedTarget.content) {
+        return resolvedTarget;
+      }
+      try {
+        const senderId = extractEntityId(resolvedTarget.sender);
+        const isSender = senderId === session.user.id;
+
+        const plaintext = await decryptMultiRecipientMessage(
+          resolvedTarget.content,
+          resolvedTarget.iv,
+          resolvedTarget.keyEnvelopes,
+          device!.deviceId,
+          device!.privateKeyJwk,
+          {
+            encAesKey: resolvedTarget.encAesKey,
+            encAesKeyForSender: resolvedTarget.encAesKeyForSender,
+            isSender,
+          }
+        );
+        return { ...resolvedTarget, content: plaintext };
+      } catch (err: any) {
+        console.error("Failed to decrypt message:", resolvedTarget._id, err?.code || err);
+        if (err?.code === "NO_ENVELOPE_FOR_DEVICE") {
+          return { ...resolvedTarget, content: "🔒 Message encrypted for other devices" };
+        }
+        return { ...resolvedTarget, content: "🔒 Decryption failed" };
+      }
+    };
+
     return await Promise.all(
       msgs.map(async (m) => {
-        if (m.isEncrypted && m.iv) {
-          try {
-            const senderId = typeof m.sender === "object" && m.sender !== null ? m.sender._id : m.sender;
-            const isSender = senderId === session.user.id;
-
-            const plaintext = await decryptMultiRecipientMessage(
-              m.content,
-              m.iv,
-              m.keyEnvelopes,
-              device.deviceId,
-              device.privateKeyJwk,
-              {
-                encAesKey: m.encAesKey,
-                encAesKeyForSender: m.encAesKeyForSender,
-                isSender,
-              }
-            );
-            return { ...m, content: plaintext };
-          } catch (err: any) {
-            console.error("Failed to decrypt message:", m._id, err?.code || err);
-            if (err?.code === "NO_ENVELOPE_FOR_DEVICE") {
-              return { ...m, content: "🔒 Message encrypted for other devices" };
-            }
-            return { ...m, content: "🔒 Decryption failed" };
-          }
+        const decryptedMsg = await decryptSingleTarget(m);
+        if (decryptedMsg?.replyTo && typeof decryptedMsg.replyTo === "object" && decryptedMsg.replyTo.isEncrypted) {
+          const decryptedReply = await decryptSingleTarget(decryptedMsg.replyTo);
+          return { ...decryptedMsg, replyTo: decryptedReply };
         }
-        return m;
+        return decryptedMsg;
       })
     );
   }, [session?.user?.id, localDevice]);
@@ -758,6 +940,51 @@ export default function ChatPage() {
     }, 300);
   };
 
+  // Handle Accepting or Declining a Chat Request (v4.0 privacy)
+  const handleChatRequestAction = async (chatId: string, action: "accept" | "decline") => {
+    if (!chatId || requestActionLoading) return;
+    setRequestActionLoading(true);
+    try {
+      const res = await fetch("/api/chats/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chatId, action }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.message || "Failed to update chat request");
+      }
+
+      const newStatus = action === "accept" ? "accepted" : "declined";
+      setSelectedChat((prev: any) =>
+        prev && String(prev._id) === String(chatId)
+          ? { ...prev, status: newStatus, isRequest: false, isPendingSender: false }
+          : prev
+      );
+      setChats((prev) =>
+        prev.map((c) =>
+          String(c._id) === String(chatId)
+            ? { ...c, status: newStatus, isRequest: false, isPendingSender: false }
+            : c
+        )
+      );
+
+      if (socket) {
+        socket.emit("chat_request_response", {
+          chatId,
+          requesterId: selectedChat?.requestedBy?.toString(),
+          recipientId: session?.user?.id,
+          action,
+        });
+      }
+    } catch (err: any) {
+      console.error("Chat request action error:", err);
+      alert(err.message || "Failed to process chat request");
+    } finally {
+      setRequestActionLoading(false);
+    }
+  };
+
   // Start or open a chat with a user
   const openChatWithUser = async (user: any) => {
     if (user._id === AI_CHAT_ID) {
@@ -781,6 +1008,10 @@ export default function ChatPage() {
         otherUser: user,
         latestMessage: null,
         unreadCount: 0,
+        status: "pending",
+        requestedBy: session?.user?.id,
+        isPendingSender: true,
+        isRequest: false,
       });
     }
     setMobileView("chat");
@@ -806,38 +1037,486 @@ export default function ChatPage() {
     }
   };
 
-  // Fetch messages for selected chat
+  const flushOfflineOutboxRef = useRef<(forceImmediate?: boolean) => Promise<void>>(async () => {});
+  const syncActiveChatRef = useRef<() => Promise<void>>(async () => {});
+  const refreshRecipientKeysRef = useRef<(chatOverride?: any) => Promise<void>>(async () => {});
+  const hasSocketConnectedOnceRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    refreshRecipientKeysRef.current = refreshRecipientKeys;
+  }, [refreshRecipientKeys]);
+
+  // Build in-memory UI overlay from IndexedDB outbound queue (never stores plaintext in IndexedDB)
+  const buildQueuedOverlayForChat = useCallback(async (chatId?: string | null) => {
+    if (!chatId || typeof window === "undefined") return [];
+    const pending = await listPendingOutboundMessages(chatId);
+    if (pending.length === 0) return [];
+
+    const myId = sessionRef.current?.user?.id;
+    const myName = sessionRef.current?.user?.name || "You";
+
+    const rawPlaceholders = pending.map((item) => ({
+      _id: `queued_${item.clientMessageId}`,
+      clientMessageId: item.clientMessageId,
+      chat: item.chatId,
+      sender: { _id: myId, name: myName },
+      content: (item.requestBody.content as string) || "",
+      isEncrypted: Boolean(item.requestBody.isEncrypted),
+      keyEnvelopes: item.requestBody.keyEnvelopes,
+      encAesKey: item.requestBody.encAesKey,
+      encAesKeyForSender: item.requestBody.encAesKeyForSender,
+      iv: item.requestBody.iv,
+      senderDeviceId: item.requestBody.senderDeviceId,
+      type: (item.requestBody.type as string) || "text",
+      fileUrl: item.requestBody.fileUrl,
+      fileName: item.requestBody.fileName,
+      fileSize: item.requestBody.fileSize,
+      voiceDuration: item.requestBody.voiceDuration,
+      createdAt: new Date(item.createdAt).toISOString(),
+      status: "queued",
+      readBy: [],
+      reactions: [],
+      _offlineQueued: true,
+    }));
+
+    return await decryptMessagesArray(rawPlaceholders);
+  }, [decryptMessagesArray]);
+
+  // Fetch latest 50 messages for selected chat with cursor pagination metadata
   const fetchMessages = useCallback(async (receiverId: string | null, chatId?: string | null) => {
     if (receiverId === AI_CHAT_ID || chatId === AI_CHAT_ID) return;
+    const isHidden = typeof document !== "undefined" && document.hidden;
+    setHasMoreMessages(false);
+    setNextMessagesCursor(null);
+    hasMoreMessagesRef.current = false;
+    nextMessagesCursorRef.current = null;
+    lastSyncAtRef.current = null;
+
     try {
-      const query = chatId ? `chatId=${chatId}` : `receiverId=${receiverId}`;
-      const res = await fetch(`/api/messages?${query}`);
-      if (res.ok) {
-        const rawMsgs = await res.json();
-        const decrypted = await decryptMessagesArray(rawMsgs);
-        setMessages(decrypted);
-        scrollToBottom();
-        if (socket) {
-          if (chatId) {
-            socket.emit("mark_seen", { chatId, receiverId: session?.user?.id });
-          } else if (receiverId) {
-            socket.emit("mark_seen", { senderId: receiverId, receiverId: session?.user?.id });
-          }
+      const baseQuery = chatId ? `chatId=${chatId}` : `receiverId=${receiverId}`;
+      const markSeenParam = isHidden ? "&markSeen=false" : "";
+      const res = await fetch(`/api/messages?${baseQuery}&limit=50${markSeenParam}`);
+      if (!res.ok) return;
+
+      const payload = await res.json();
+      const rawMsgs = Array.isArray(payload) ? payload : payload.messages || [];
+      const resolvedChatId = payload?.chatMeta?._id || chatId || null;
+
+      // Guard against stale async fetch if user switched chats rapidly
+      const currentActive = selectedChatRef.current;
+      if (currentActive) {
+        const stillSame = chatId
+          ? String(currentActive._id || "") === String(chatId)
+          : String(currentActive.otherUser?._id || "") === String(receiverId || "");
+        if (!stillSame) return;
+      }
+
+      const decrypted = await decryptMessagesArray(rawMsgs);
+      const queuedOverlay = await buildQueuedOverlayForChat(resolvedChatId || currentActive?._id);
+      const merged = mergeMessagesChronologically(decrypted, queuedOverlay);
+
+      setMessages(merged);
+      setHasMoreMessages(Boolean(!Array.isArray(payload) && payload.hasMore));
+      setNextMessagesCursor(!Array.isArray(payload) ? payload.nextCursor || null : null);
+      hasMoreMessagesRef.current = Boolean(!Array.isArray(payload) && payload.hasMore);
+      nextMessagesCursorRef.current = !Array.isArray(payload) ? payload.nextCursor || null : null;
+      lastSyncAtRef.current =
+        (!Array.isArray(payload) && payload.serverTime) || new Date().toISOString();
+
+      if (!Array.isArray(payload) && payload.chatMeta) {
+        setSelectedChat((prev: any) => {
+          if (!prev) return prev;
+          const prevId = String(prev._id || "");
+          const metaId = String(payload.chatMeta._id || "");
+          if (prevId && metaId && prevId !== metaId) return prev;
+          return {
+            ...prev,
+            _id: prev._id || payload.chatMeta._id,
+            pinnedMessages: payload.chatMeta.pinnedMessages ?? prev.pinnedMessages,
+            disappearingTimer: payload.chatMeta.disappearingTimer ?? prev.disappearingTimer,
+            status: payload.chatMeta.status ?? prev.status,
+          };
+        });
+      }
+
+      scrollToBottom();
+
+      // Emit real-time read receipt ONLY when tab is visible and user has readReceipts enabled
+      if (socket && !isHidden && readReceiptsEnabledRef.current) {
+        if (resolvedChatId && currentActive?.isGroup) {
+          socket.emit("mark_seen", { chatId: resolvedChatId, receiverId: session?.user?.id });
+        } else if (receiverId || currentActive?.otherUser?._id) {
+          socket.emit("mark_seen", {
+            chatId: resolvedChatId || undefined,
+            senderId: receiverId || currentActive?.otherUser?._id,
+            receiverId: session?.user?.id,
+          });
         }
-        // Clear unread in sidebar
+      }
+
+      // Clear unread in sidebar only if viewed in foreground
+      if (!isHidden) {
         setChats((prev) =>
           prev.map((c) => {
-            if (chatId && c._id === chatId) {
+            if (resolvedChatId && String(c._id) === String(resolvedChatId)) {
               return { ...c, unreadCount: 0 };
-            } else if (!chatId && c.otherUser?._id === receiverId) {
+            } else if (!chatId && receiverId && String(c.otherUser?._id || "") === String(receiverId)) {
               return { ...c, unreadCount: 0 };
             }
             return c;
           })
         );
       }
-    } catch { console.error("Failed to fetch messages"); }
-  }, [socket, session, decryptMessagesArray, scrollToBottom]);
+    } catch {
+      console.error("Failed to fetch messages");
+    }
+  }, [socket, session?.user?.id, decryptMessagesArray, scrollToBottom, buildQueuedOverlayForChat]);
+
+  // Load older paginated messages when scrolling upward
+  const loadOlderMessages = useCallback(async () => {
+    const active = selectedChatRef.current;
+    const cursor = nextMessagesCursorRef.current;
+    if (
+      !active ||
+      active.isAi ||
+      loadingOlderRef.current ||
+      !hasMoreMessagesRef.current ||
+      !cursor
+    ) {
+      return;
+    }
+
+    const baseQuery = active._id
+      ? `chatId=${active._id}`
+      : active.otherUser?._id
+      ? `receiverId=${active.otherUser._id}`
+      : "";
+    if (!baseQuery) return;
+
+    loadingOlderRef.current = true;
+    setLoadingOlderMessages(true);
+    const activeChatKey = active._id || active.otherUser?._id;
+    const container = messagesContainerRef.current;
+    const prevScrollHeight = container?.scrollHeight || 0;
+    const prevScrollTop = container?.scrollTop || 0;
+
+    try {
+      const res = await fetch(
+        `/api/messages?${baseQuery}&limit=50&cursor=${encodeURIComponent(cursor)}&markSeen=false`
+      );
+      if (!res.ok) return;
+
+      const payload = await res.json();
+      const rawOlder = Array.isArray(payload) ? payload : payload.messages || [];
+
+      const nowActive = selectedChatRef.current;
+      const nowKey = nowActive?._id || nowActive?.otherUser?._id;
+      if (!nowActive || nowKey !== activeChatKey) return;
+
+      const decryptedOlder = await decryptMessagesArray(rawOlder);
+      const nextCursorVal = !Array.isArray(payload) ? payload.nextCursor || null : null;
+      const hasMoreVal = Boolean(!Array.isArray(payload) && payload.hasMore);
+
+      hasMoreMessagesRef.current = hasMoreVal;
+      nextMessagesCursorRef.current = nextCursorVal;
+      setHasMoreMessages(hasMoreVal);
+      setNextMessagesCursor(nextCursorVal);
+
+      setMessages((prev) => mergeMessagesChronologically(decryptedOlder, prev));
+
+      if (container) {
+        requestAnimationFrame(() => {
+          const newScrollHeight = container.scrollHeight;
+          container.scrollTop = Math.max(0, newScrollHeight - prevScrollHeight + prevScrollTop);
+        });
+      }
+    } catch (err) {
+      console.error("Failed to load older messages:", err);
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlderMessages(false);
+    }
+  }, [decryptMessagesArray]);
+
+  // Delta synchronization for missed messages, edits, deletions, reactions, polls, and read receipts
+  const syncActiveChat = useCallback(async () => {
+    const active = selectedChatRef.current;
+    const myId = sessionRef.current?.user?.id;
+    if (!active || active.isAi || !myId) return;
+
+    const baseQuery = active._id
+      ? `chatId=${active._id}`
+      : active.otherUser?._id
+      ? `receiverId=${active.otherUser._id}`
+      : "";
+    if (!baseQuery) return;
+
+    if (!lastSyncAtRef.current) {
+      await fetchMessages(active.isGroup ? null : active.otherUser?._id || null, active._id || null);
+      return;
+    }
+
+    const activeChatKey = active._id || active.otherUser?._id;
+    const isHidden = typeof document !== "undefined" && document.hidden;
+    const sinceParam = `&since=${encodeURIComponent(lastSyncAtRef.current)}`;
+    const markSeenParam = isHidden ? "&markSeen=false" : "";
+
+    try {
+      const res = await fetch(`/api/messages?${baseQuery}${sinceParam}${markSeenParam}`);
+      if (!res.ok) return;
+
+      const payload = await res.json();
+      const rawDelta = Array.isArray(payload) ? payload : payload.messages || [];
+
+      const nowActive = selectedChatRef.current;
+      const nowKey = nowActive?._id || nowActive?.otherUser?._id;
+      if (!nowActive || nowKey !== activeChatKey) return;
+
+      const decryptedDelta = await decryptMessagesArray(rawDelta);
+      const queuedOverlay = await buildQueuedOverlayForChat(payload?.chatMeta?._id || active._id);
+
+      setMessages((prev) => {
+        const withDelta = decryptedDelta.length > 0 ? mergeMessagesChronologically(prev, decryptedDelta) : prev;
+        return queuedOverlay.length > 0 ? mergeMessagesChronologically(withDelta, queuedOverlay) : withDelta;
+      });
+
+      if (payload?.serverTime) {
+        lastSyncAtRef.current = payload.serverTime;
+      }
+
+      if (payload?.chatMeta) {
+        setSelectedChat((prev: any) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            _id: prev._id || payload.chatMeta._id,
+            pinnedMessages: payload.chatMeta.pinnedMessages ?? prev.pinnedMessages,
+            disappearingTimer: payload.chatMeta.disappearingTimer ?? prev.disappearingTimer,
+            status: payload.chatMeta.status ?? prev.status,
+          };
+        });
+      }
+
+      if (!isHidden) {
+        const hasNewIncoming = decryptedDelta.some((m: any) => extractEntityId(m.sender) !== myId);
+        if (hasNewIncoming && socket && readReceiptsEnabledRef.current) {
+          if (active.isGroup) {
+            socket.emit("mark_seen", { chatId: payload?.chatMeta?._id || active._id, receiverId: myId });
+          } else if (active.otherUser?._id) {
+            socket.emit("mark_seen", {
+              chatId: payload?.chatMeta?._id || active._id,
+              senderId: active.otherUser._id,
+              receiverId: myId,
+            });
+          }
+        }
+        setChats((prev) =>
+          prev.map((c) => {
+            const matchById = active._id && String(c._id) === String(active._id);
+            const matchByUser = active.otherUser?._id && String(c.otherUser?._id || "") === String(active.otherUser._id);
+            return matchById || matchByUser ? { ...c, unreadCount: 0 } : c;
+          })
+        );
+      }
+    } catch (err) {
+      console.error("Failed to sync active chat:", err);
+    }
+  }, [decryptMessagesArray, buildQueuedOverlayForChat, fetchMessages, socket]);
+
+  // Process IndexedDB offline outbound queue sequentially without regenerating E2EE envelopes
+  const flushOfflineOutbox = useCallback(async (forceImmediate = false) => {
+    if (processingOutboxRef.current || !isMountedRef.current) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+    processingOutboxRef.current = true;
+    let nextWakeAt: number | null = null;
+
+    try {
+      const pending = await listPendingOutboundMessages();
+      const now = Date.now();
+
+      for (const item of pending) {
+        if (!forceImmediate && item.nextAttemptAt > now) {
+          nextWakeAt = nextWakeAt === null ? item.nextAttemptAt : Math.min(nextWakeAt, item.nextAttemptAt);
+          continue;
+        }
+
+        try {
+          // Retry sends the IDENTICAL E2EE ciphertext, iv, keyEnvelopes, and clientMessageId
+          const res = await fetch("/api/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(item.requestBody),
+          });
+
+          if (res.ok) {
+            const persisted = await res.json();
+            await removeOutboundMessage(item.clientMessageId);
+
+            const decryptedArr = await decryptMessagesArray([persisted]);
+            const decryptedMsg = { ...decryptedArr[0], _offlineQueued: false };
+
+            const active = selectedChatRef.current;
+            const persistedChatId = extractEntityId(persisted.chat);
+            if (
+              active &&
+              (String(active._id || "") === persistedChatId ||
+                (!active.isGroup && item.receiverId && String(active.otherUser?._id || "") === String(item.receiverId)))
+            ) {
+              setMessages((prev) => mergeMessagesChronologically(prev, [decryptedMsg]));
+            }
+
+            if (socket && socket.connected) {
+              if (item.receiverId && !active?.isGroup) {
+                socket.emit("send_message", { receiverId: item.receiverId, message: persisted });
+              } else {
+                socket.emit("send_message", { chatId: persistedChatId || item.chatId, message: persisted });
+              }
+            }
+
+            const previewContent = decryptedMsg.content || (
+              decryptedMsg.type === "image" ? "📷 Photo" :
+              decryptedMsg.type === "file" ? "📎 Attachment" :
+              decryptedMsg.type === "voice" ? "🎤 Voice message" :
+              decryptedMsg.type === "poll" ? "📊 Poll" : ""
+            );
+
+            setChats((prev) =>
+              prev
+                .map((c) => {
+                  if (String(c._id) === persistedChatId || String(c._id) === item.chatId) {
+                    return {
+                      ...c,
+                      latestMessage: {
+                        _id: persisted._id,
+                        content: previewContent,
+                        sender: extractEntityId(persisted.sender) || sessionRef.current?.user?.id,
+                        createdAt: persisted.createdAt || new Date().toISOString(),
+                        type: persisted.type || "text",
+                      },
+                      updatedAt: persisted.createdAt || new Date().toISOString(),
+                    };
+                  }
+                  return c;
+                })
+                .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime())
+            );
+          } else if (!isRetryableHttpStatus(res.status)) {
+            const errBody = await res.json().catch(() => ({}));
+            await removeOutboundMessage(item.clientMessageId);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.clientMessageId === item.clientMessageId
+                  ? { ...m, _offlineQueued: false, status: "failed", _failedError: errBody.message || "Failed to send" }
+                  : m
+              )
+            );
+          } else {
+            const updated = await markOutboundAttemptFailed(item.clientMessageId, `HTTP ${res.status}`);
+            if (updated) {
+              nextWakeAt = nextWakeAt === null ? updated.nextAttemptAt : Math.min(nextWakeAt, updated.nextAttemptAt);
+            }
+            break;
+          }
+        } catch (networkErr: any) {
+          const updated = await markOutboundAttemptFailed(
+            item.clientMessageId,
+            networkErr?.message || "Network error"
+          );
+          if (updated) {
+            nextWakeAt = nextWakeAt === null ? updated.nextAttemptAt : Math.min(nextWakeAt, updated.nextAttemptAt);
+          }
+          break;
+        }
+      }
+    } finally {
+      processingOutboxRef.current = false;
+      if (outboxTimerRef.current) {
+        clearTimeout(outboxTimerRef.current);
+        outboxTimerRef.current = null;
+      }
+      if (
+        nextWakeAt !== null &&
+        isMountedRef.current &&
+        (typeof navigator === "undefined" || navigator.onLine !== false)
+      ) {
+        const delayMs = Math.max(500, nextWakeAt - Date.now());
+        outboxTimerRef.current = setTimeout(() => {
+          flushOfflineOutboxRef.current();
+        }, delayMs);
+      }
+    }
+  }, [decryptMessagesArray, socket]);
+
+  useEffect(() => {
+    syncActiveChatRef.current = syncActiveChat;
+  }, [syncActiveChat]);
+
+  useEffect(() => {
+    flushOfflineOutboxRef.current = flushOfflineOutbox;
+  }, [flushOfflineOutbox]);
+
+  // Recover missed messages/receipts & flush queued messages on socket reconnect, online restore, and tab foregrounding
+  useEffect(() => {
+    if (status !== "authenticated") return;
+
+    const triggerRecovery = () => {
+      flushOfflineOutboxRef.current(true);
+      syncActiveChatRef.current();
+      fetchChatsRef.current();
+      refreshRecipientKeysRef.current();
+    };
+
+    const handleOnline = () => triggerRecovery();
+    const handleVisibilityChange = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        triggerRecovery();
+      }
+    };
+    const handleRefreshChats = () => {
+      fetchChatsRef.current();
+      syncActiveChatRef.current();
+    };
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("zline:refresh_chats", handleRefreshChats);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    // Flush any queued items left in IndexedDB after a reload once authenticated
+    flushOfflineOutboxRef.current(true);
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("zline:refresh_chats", handleRefreshChats);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [status]);
+
+  // Trigger full delta sync whenever Socket.IO reconnects after being disconnected
+  useEffect(() => {
+    if (!socket) return;
+
+    const onSocketConnect = () => {
+      if (hasSocketConnectedOnceRef.current) {
+        flushOfflineOutboxRef.current(true);
+        syncActiveChatRef.current();
+        fetchChatsRef.current();
+        refreshRecipientKeysRef.current();
+      } else {
+        hasSocketConnectedOnceRef.current = true;
+        flushOfflineOutboxRef.current(true);
+      }
+    };
+
+    if (isConnected && !hasSocketConnectedOnceRef.current) {
+      hasSocketConnectedOnceRef.current = true;
+    }
+
+    socket.on("connect", onSocketConnect);
+    return () => {
+      socket.off("connect", onSocketConnect);
+    };
+  }, [socket, isConnected]);
 
   useEffect(() => {
     if (selectedChat?.isAi) return;
@@ -997,6 +1676,8 @@ export default function ChatPage() {
           ? String(decryptedMsg.chat._id || decryptedMsg.chat.id || "")
           : String(decryptedMsg.chat || "");
 
+      const isHidden = typeof document !== "undefined" && document.hidden;
+
       // Determine if message belongs to the currently active conversation
       const isCurrentChat = Boolean(
         currentChat && (
@@ -1006,28 +1687,57 @@ export default function ChatPage() {
       );
 
       if (isCurrentChat) {
-        // Prevent duplicate messages in active chat state
-        setMessages((prev) => {
-          if (prev.some((m) => String(m._id) === String(decryptedMsg._id))) {
-            return prev;
-          }
-          return [...prev, decryptedMsg];
-        });
+        const messageForState =
+          senderId && senderId !== currentUserId
+            ? {
+                ...decryptedMsg,
+                status:
+                  !isHidden && readReceiptsEnabledRef.current && !currentChat.isGroup
+                    ? pickHigherStatus(decryptedMsg.status, "seen")
+                    : pickHigherStatus(decryptedMsg.status, "delivered"),
+              }
+            : decryptedMsg;
+
+        // Deduplicate by _id and reconcile optimistic clientMessageId entries monotonically
+        setMessages((prev) => mergeMessagesChronologically(prev, [messageForState]));
+        lastSyncAtRef.current = new Date().toISOString();
         scrollToBottom();
 
-        // If message is from someone else, mark it as seen immediately
         if (senderId && senderId !== currentUserId) {
-          decryptedMsg.status = "seen";
-          if (currentChat.isGroup) {
-            socket.emit("mark_seen", { chatId: messageChatId || currentChatId, receiverId: currentUserId });
+          if (!isHidden) {
+            if (readReceiptsEnabledRef.current) {
+              if (currentChat.isGroup) {
+                socket.emit("mark_seen", { chatId: messageChatId || currentChatId, receiverId: currentUserId });
+              } else {
+                socket.emit("mark_seen", { chatId: messageChatId || currentChatId || undefined, senderId, receiverId: currentUserId });
+              }
+            } else {
+              socket.emit("message_delivered", { messageId: decryptedMsg._id, senderId });
+            }
+            // Persists private lastReadAt even if readReceipts is false (API enforces privacy)
+            fetch("/api/messages", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ messageId: decryptedMsg._id, status: "seen" }),
+            }).catch((err) => console.error("Failed to mark message as seen:", err));
           } else {
-            socket.emit("mark_seen", { senderId: senderId, receiverId: currentUserId });
+            socket.emit("message_delivered", { messageId: decryptedMsg._id, senderId });
+            fetch("/api/messages", {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ messageId: decryptedMsg._id, status: "delivered" }),
+            }).catch((err) => console.error("Failed to mark message as delivered:", err));
+
+            setChats((prev) =>
+              prev.map((c) => {
+                const isMatch = Boolean(
+                  (messageChatId && String(c._id) === messageChatId) ||
+                  (!c.isGroup && c.otherUser?._id && String(c.otherUser._id) === senderId)
+                );
+                return isMatch ? { ...c, unreadCount: (c.unreadCount || 0) + 1 } : c;
+              })
+            );
           }
-          fetch("/api/messages", {
-            method: "PATCH",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ messageId: decryptedMsg._id, status: "seen" }),
-          }).catch((err) => console.error("Failed to mark message as seen:", err));
         }
       } else if (senderId && senderId !== currentUserId) {
         // Message from someone we're not currently chatting with — emit delivery & increment unread
@@ -1110,51 +1820,114 @@ export default function ChatPage() {
 
     const handleMessagesSeen = ({ chatId, receiverId, readAt }: { chatId?: string; receiverId: string; readAt?: string }) => {
       const currentChat = selectedChatRef.current;
+      const readerId = String(receiverId || "");
+      if (!readerId) return;
+
       const isMatch = Boolean(
         currentChat && (
           (chatId && String(currentChat._id) === String(chatId)) ||
-          (currentChat.otherUser?._id && String(currentChat.otherUser._id) === String(receiverId))
+          (currentChat.otherUser?._id && String(currentChat.otherUser._id) === readerId)
         )
       );
       if (isMatch) {
+        const dateVal = readAt ? new Date(readAt) : new Date();
+        const groupMemberIds: string[] = currentChat.isGroup && Array.isArray(currentChat.users)
+          ? currentChat.users.map((u: any) => extractEntityId(u)).filter(Boolean)
+          : [];
+
         setMessages((prev) =>
           prev.map((m) => {
-            if (m.status !== "seen") {
-              const updatedReadBy = [...(m.readBy || [])];
-              const dateVal = readAt ? new Date(readAt) : new Date();
-              if (!updatedReadBy.some((r: any) => {
-                const rUserId = typeof r.userId === "object" && r.userId !== null
-                  ? String(r.userId._id || r.userId.id || "")
-                  : String(r.userId || "");
-                return rUserId === String(receiverId);
-              })) {
-                updatedReadBy.push({ userId: receiverId, readAt: dateVal } as any);
-              }
-              return { ...m, status: "seen", readBy: updatedReadBy };
+            if (m._offlineQueued || m.status === "queued" || m.status === "failed") return m;
+            // Never mark a sender's own message as seen
+            const msgSenderId = extractEntityId(m.sender);
+            if (!msgSenderId || msgSenderId === readerId) return m;
+
+            const updatedReadBy = [...(m.readBy || [])];
+            if (!updatedReadBy.some((r: any) => extractEntityId(r.userId) === readerId)) {
+              updatedReadBy.push({ userId: readerId, readAt: dateVal } as any);
             }
-            return m;
+
+            let nextStatus = m.status;
+            if (!currentChat.isGroup) {
+              nextStatus = pickHigherStatus(m.status, "seen");
+            } else if (groupMemberIds.length > 0) {
+              const otherMemberIds = groupMemberIds.filter((uid) => uid !== msgSenderId);
+              const allRead =
+                otherMemberIds.length > 0 &&
+                otherMemberIds.every((uid) =>
+                  updatedReadBy.some((r: any) => extractEntityId(r.userId) === uid)
+                );
+              if (allRead) {
+                nextStatus = pickHigherStatus(m.status, "seen");
+              } else {
+                nextStatus = pickHigherStatus(m.status, "delivered");
+              }
+            }
+
+            return { ...m, status: nextStatus, readBy: updatedReadBy };
           })
         );
       }
     };
 
-    const handleReadReceipt = ({ messageId, userId, readAt }: { messageId: string; userId: string; readAt: string }) => {
+    const handleReadReceipt = ({ chatId, messageId, userId, readAt }: { chatId?: string; messageId: string; userId: string; readAt: string }) => {
+      const readerId = String(userId || "");
+      const currentChat = selectedChatRef.current;
+      const groupMemberIds: string[] = currentChat?.isGroup && Array.isArray(currentChat.users)
+        ? currentChat.users.map((u: any) => extractEntityId(u)).filter(Boolean)
+        : [];
+
       setMessages((prev) =>
         prev.map((m) => {
-          if (m._id === messageId) {
-            const updatedReadBy = [...(m.readBy || [])];
-            if (!updatedReadBy.some((r: any) => (r.userId?.toString() === userId || r.userId?._id?.toString() === userId))) {
-              updatedReadBy.push({ userId, readAt: new Date(readAt) } as any);
-            }
-            return { ...m, status: "seen", readBy: updatedReadBy };
+          if (m._id !== messageId) return m;
+          const msgSenderId = extractEntityId(m.sender);
+          if (!msgSenderId || msgSenderId === readerId) return m;
+
+          const updatedReadBy = [...(m.readBy || [])];
+          if (!updatedReadBy.some((r: any) => extractEntityId(r.userId) === readerId)) {
+            updatedReadBy.push({ userId: readerId, readAt: new Date(readAt) } as any);
           }
-          return m;
+
+          let nextStatus = m.status;
+          const isGroupChat = currentChat?.isGroup && (!chatId || String(currentChat._id) === String(chatId));
+          if (!isGroupChat) {
+            nextStatus = pickHigherStatus(m.status, "seen");
+          } else if (groupMemberIds.length > 0) {
+            const otherMemberIds = groupMemberIds.filter((uid) => uid !== msgSenderId);
+            const allRead =
+              otherMemberIds.length > 0 &&
+              otherMemberIds.every((uid) =>
+                updatedReadBy.some((r: any) => extractEntityId(r.userId) === uid)
+              );
+            nextStatus = allRead ? pickHigherStatus(m.status, "seen") : pickHigherStatus(m.status, "delivered");
+          }
+
+          return { ...m, status: nextStatus, readBy: updatedReadBy };
         })
       );
     };
 
-    const handleStatusUpdate = ({ messageId, status }: { messageId: string; status: string }) => {
-      setMessages((prev) => prev.map((m) => m._id === messageId ? { ...m, status } : m));
+    const handleStatusUpdate = ({ messageId, status }: { messageId: string; status: "sent" | "delivered" | "seen" }) => {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m._id !== messageId) return m;
+          return { ...m, status: pickHigherStatus(m.status, status) };
+        })
+      );
+      setChats((prev) =>
+        prev.map((c) => {
+          if (c.latestMessage?._id === messageId) {
+            return {
+              ...c,
+              latestMessage: {
+                ...c.latestMessage,
+                status: pickHigherStatus(c.latestMessage.status, status),
+              },
+            };
+          }
+          return c;
+        })
+      );
     };
 
     const handleTyping = ({ chatId, senderId }: { chatId?: string; senderId: string }) => {
@@ -1288,6 +2061,28 @@ export default function ChatPage() {
       );
     };
 
+    const handleChatRequestUpdated = (data: { chatId: string; action: "accept" | "decline" }) => {
+      const newStatus = data.action === "accept" ? "accepted" : "declined";
+      setSelectedChat((prev: any) => {
+        if (prev && String(prev._id) === String(data.chatId)) {
+          return {
+            ...prev,
+            status: newStatus,
+            isRequest: false,
+            isPendingSender: false,
+          };
+        }
+        return prev;
+      });
+      setChats((prev) =>
+        prev.map((c) =>
+          String(c._id) === String(data.chatId)
+            ? { ...c, status: newStatus, isRequest: false, isPendingSender: false }
+            : c
+        )
+      );
+    };
+
     socket.on("receive_message", handleReceiveMessage);
     socket.on("messages_seen", handleMessagesSeen);
     socket.on("message_status_update", handleStatusUpdate);
@@ -1306,6 +2101,7 @@ export default function ChatPage() {
     socket.on("message_pinned", handleMessagePinned);
     socket.on("message_unpinned", handleMessageUnpinned);
     socket.on("timer_updated", handleTimerUpdated);
+    socket.on("chat_request_updated", handleChatRequestUpdated);
 
     return () => {
       socket.off("receive_message", handleReceiveMessage);
@@ -1326,6 +2122,7 @@ export default function ChatPage() {
       socket.off("message_pinned", handleMessagePinned);
       socket.off("message_unpinned", handleMessageUnpinned);
       socket.off("timer_updated", handleTimerUpdated);
+      socket.off("chat_request_updated", handleChatRequestUpdated);
     };
   }, [socket, decryptMessagesArray, scrollToBottom]); // stable — never re-registers due to selectedChat/session changes
 
@@ -1725,33 +2522,127 @@ Keep it concise, professional, and directly useful.`;
     }
   }, [translatedMessages]);
 
-  // Core: send a message object (text or media) to the API + socket
+  // Ensure 1:1 chat record & recipient device keys exist before E2EE text or media upload
+  const resolveEncryptionContextForChat = async () => {
+    if (!selectedChat || !session?.user?.id) {
+      throw new Error("No active chat or authenticated user.");
+    }
+    const senderDev = localDevice || (await getOrCreateLocalDevice(session.user.id));
+    if (!localDevice) setLocalDevice(senderDev);
+
+    let effectiveRecipientDevices = targetRecipientDevices;
+    let resolvedChatId: string | null = selectedChat._id || null;
+
+    if (!selectedChat.isGroup && selectedChat.otherUser?._id) {
+      if (!resolvedChatId && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+        const initRes = await fetch("/api/chats", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ receiverId: selectedChat.otherUser._id }),
+        });
+        if (initRes.ok) {
+          const ensuredChat = await initRes.json();
+          resolvedChatId = ensuredChat._id;
+          setSelectedChat((prev: any) => (prev ? { ...prev, _id: resolvedChatId } : prev));
+        }
+      }
+
+      if (resolvedChatId && effectiveRecipientDevices.length === 0) {
+        const keysRes = await fetch(
+          `/api/devices/keys?userIds=${selectedChat.otherUser._id}&chatId=${resolvedChatId}`
+        );
+        if (keysRes.ok) {
+          const keysData = await keysRes.json();
+          if (Array.isArray(keysData?.devices)) {
+            effectiveRecipientDevices = keysData.devices
+              .filter((d: any) => d.deviceId !== senderDev.deviceId)
+              .map((d: any) => ({
+                deviceId: d.deviceId,
+                userId: typeof d.userId === "object" ? d.userId._id || d.userId : d.userId,
+                publicKey: d.publicKey,
+              }));
+            setTargetRecipientDevices(effectiveRecipientDevices);
+          }
+        }
+      }
+    }
+
+    return { senderDev, effectiveRecipientDevices, resolvedChatId };
+  };
+
+  // Core: send a message object (text or media) to the API + socket with IndexedDB offline queuing & idempotency
   const dispatchMessage = async (payload: {
     content?: string;
     type?: string;
     fileUrl?: string;
     fileName?: string;
     fileSize?: number;
+    mediaId?: string;
+    mediaEncrypted?: boolean;
     replyTo?: string;
     voiceDuration?: number;
   }) => {
     if (!selectedChat) return;
     setMediaError(null);
+    const clientMessageId = generateClientMessageId();
+    const plaintextForLocalUi = payload.content || "";
+    const replyingToSnapshot = replyingTo;
+
     try {
-      const body: any = { ...payload };
+      const body: any = { ...payload, clientMessageId };
+      let effectiveRecipientDevices = targetRecipientDevices;
+      let resolvedChatId = selectedChat._id;
+
       if (selectedChat.isGroup) {
         body.chatId = selectedChat._id;
       } else {
         if (!selectedChat.otherUser?._id) return;
         body.receiverId = selectedChat.otherUser._id;
+
+        // If this is the first message to a searched user, ensure the pending chat exists first
+        // so /api/devices/keys can strictly enforce shared Chat membership and encrypt message #1.
+        if (!resolvedChatId && payload.type === "text" && payload.content && localDevice && (typeof navigator === "undefined" || navigator.onLine !== false)) {
+          try {
+            const initRes = await fetch("/api/chats", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ receiverId: selectedChat.otherUser._id }),
+            });
+            if (initRes.ok) {
+              const ensuredChat = await initRes.json();
+              resolvedChatId = ensuredChat._id;
+              body.chatId = resolvedChatId;
+              setSelectedChat((prev: any) => (prev ? { ...prev, _id: resolvedChatId } : prev));
+
+              const keysRes = await fetch(
+                `/api/devices/keys?userIds=${selectedChat.otherUser._id}&chatId=${resolvedChatId}`
+              );
+              if (keysRes.ok) {
+                const keysData = await keysRes.json();
+                if (Array.isArray(keysData?.devices)) {
+                  effectiveRecipientDevices = keysData.devices
+                    .filter((d: any) => d.deviceId !== localDevice.deviceId)
+                    .map((d: any) => ({
+                      deviceId: d.deviceId,
+                      userId: typeof d.userId === "object" ? d.userId._id || d.userId : d.userId,
+                      publicKey: d.publicKey,
+                    }));
+                  setTargetRecipientDevices(effectiveRecipientDevices);
+                }
+              }
+            }
+          } catch (initErr) {
+            console.error("Failed to initialize encrypted chat session:", initErr);
+          }
+        }
       }
 
-      // Perform v3.0 Multi-Device E2EE if recipient devices are available and message is text type
-      if (payload.type === "text" && payload.content && targetRecipientDevices.length > 0 && localDevice) {
+      // Perform v3.0 Multi-Device E2EE ONCE before sending or queuing (never regenerated on retry)
+      if (payload.content && effectiveRecipientDevices.length > 0 && localDevice) {
         try {
           const encrypted = await encryptMultiRecipientMessage(
             payload.content,
-            targetRecipientDevices,
+            effectiveRecipientDevices,
             {
               deviceId: localDevice.deviceId,
               userId: session?.user?.id,
@@ -1774,18 +2665,81 @@ Keep it concise, professional, and directly useful.`;
         }
       }
 
-      if (replyingTo) {
-        body.replyTo = replyingTo._id;
+      if (payload.mediaEncrypted) {
+        body.isEncrypted = true;
+      }
+
+      if (replyingToSnapshot) {
+        body.replyTo = replyingToSnapshot._id;
         setReplyingTo(null);
       }
 
-      const res = await fetch("/api/messages", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const enqueueOfflinePayload = async (reason: string) => {
+        const createdAtMs = Date.now();
+        const targetChatKey = String(resolvedChatId || body.chatId || body.receiverId || "");
+        await enqueueOutboundMessage({
+          clientMessageId,
+          chatId: targetChatKey,
+          receiverId: body.receiverId || null,
+          requestBody: body,
+          createdAt: createdAtMs,
+          meta: {
+            type: body.type || "text",
+            isEncrypted: Boolean(body.isEncrypted),
+          },
+        });
+        await markOutboundAttemptFailed(clientMessageId, reason);
+
+        const optimisticMsg = {
+          _id: `queued_${clientMessageId}`,
+          clientMessageId,
+          chat: targetChatKey,
+          sender: { _id: session?.user?.id, name: session?.user?.name || "You" },
+          content: plaintextForLocalUi || body.content || "",
+          isEncrypted: Boolean(body.isEncrypted),
+          type: body.type || "text",
+          fileUrl: body.fileUrl,
+          fileName: body.fileName,
+          fileSize: body.fileSize,
+          mediaId: body.mediaId,
+          mediaEncrypted: Boolean(body.mediaEncrypted),
+          voiceDuration: body.voiceDuration,
+          replyTo: replyingToSnapshot || undefined,
+          createdAt: new Date(createdAtMs).toISOString(),
+          status: "queued",
+          readBy: [],
+          reactions: [],
+          _offlineQueued: true,
+        };
+
+        setMessages((prev) => mergeMessagesChronologically(prev, [optimisticMsg]));
+        scrollToBottom();
+        flushOfflineOutboxRef.current();
+      };
+
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        await enqueueOfflinePayload("Device offline");
+        return;
+      }
+
+      let res: Response;
+      try {
+        res = await fetch("/api/messages", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      } catch (networkErr: any) {
+        await enqueueOfflinePayload(networkErr?.message || "Network error");
+        return;
+      }
+
       if (!res.ok) {
-        const err = await res.json();
+        if (isRetryableHttpStatus(res.status)) {
+          await enqueueOfflinePayload(`HTTP ${res.status}`);
+          return;
+        }
+        const err = await res.json().catch(() => ({}));
         setMediaError(err.message || "Failed to send");
         return;
       }
@@ -1797,9 +2751,10 @@ Keep it concise, professional, and directly useful.`;
         decryptedMsg = decryptedArr[0];
       }
 
-      setMessages((prev) => [...prev, decryptedMsg]);
+      setMessages((prev) => mergeMessagesChronologically(prev, [decryptedMsg]));
+      lastSyncAtRef.current = new Date().toISOString();
       scrollToBottom();
-      if (socket) {
+      if (socket && socket.connected) {
         if (selectedChat.isGroup) {
           socket.emit("send_message", { chatId: selectedChat._id, message });
         } else {
@@ -1813,12 +2768,23 @@ Keep it concise, professional, and directly useful.`;
         const exists = prev.some((c) => selectedChat.isGroup ? c._id === chatIdVal : c.otherUser?._id === chatIdVal);
         const previewContent = decryptedMsg.content || "";
         const previewType = (payload.type as string) || "text";
+        const msgCreatedAt = message.createdAt || new Date().toISOString();
         let updated;
         if (exists) {
           updated = prev.map((c) => {
             const isMatch = selectedChat.isGroup ? c._id === chatIdVal : c.otherUser?._id === chatIdVal;
             if (isMatch) {
-              return { ...c, latestMessage: { content: previewContent, sender: session?.user?.id, createdAt: new Date().toISOString(), type: previewType }, updatedAt: new Date().toISOString() };
+              return {
+                ...c,
+                latestMessage: {
+                  _id: message._id,
+                  content: previewContent,
+                  sender: session?.user?.id,
+                  createdAt: msgCreatedAt,
+                  type: previewType,
+                },
+                updatedAt: msgCreatedAt,
+              };
             }
             return c;
           });
@@ -1831,9 +2797,15 @@ Keep it concise, professional, and directly useful.`;
               chatInitial: selectedChat.chatInitial,
               isOnline: selectedChat.isOnline,
               otherUser: selectedChat.otherUser,
-              latestMessage: { content: previewContent, sender: session?.user?.id, createdAt: new Date().toISOString(), type: previewType },
+              latestMessage: {
+                _id: message._id,
+                content: previewContent,
+                sender: session?.user?.id,
+                createdAt: msgCreatedAt,
+                type: previewType,
+              },
               unreadCount: 0,
-              updatedAt: new Date().toISOString(),
+              updatedAt: msgCreatedAt,
             },
             ...prev,
           ];
@@ -1850,20 +2822,39 @@ Keep it concise, professional, and directly useful.`;
   };
 
   const handleVoiceSend = async (blob: Blob, duration: number) => {
+    if (!selectedChat) return;
     setIsUploading(true);
+    setMediaError(null);
     try {
-      const formData = new FormData();
-      formData.append("file", blob, "voice-message.webm");
-      const res = await fetch("/api/upload", { method: "POST", body: formData });
-      if (!res.ok) {
-        const err = await res.json();
-        setMediaError(err.message || "Upload failed");
-        return;
-      }
-      const { fileUrl, fileName, fileSize, type } = await res.json();
-      await dispatchMessage({ content: "", type, fileUrl, fileName, fileSize, voiceDuration: duration });
-    } catch {
-      setMediaError("Failed to send voice message.");
+      const { senderDev, effectiveRecipientDevices, resolvedChatId } =
+        await resolveEncryptionContextForChat();
+
+      const uploadResult = await encryptAndUploadMedia({
+        file: blob,
+        fileName: "voice-message.webm",
+        mimeType: blob.type || "audio/webm",
+        mediaType: "voice",
+        chatId: resolvedChatId,
+        receiverId: selectedChat.isGroup ? undefined : selectedChat.otherUser?._id,
+        targetDevices: effectiveRecipientDevices,
+        senderDevice: {
+          deviceId: senderDev.deviceId,
+          userId: session?.user?.id,
+          publicKey: senderDev.publicKeyJwk,
+        },
+        voiceDuration: duration,
+      });
+
+      await dispatchMessage({
+        content: "",
+        type: "voice",
+        mediaId: uploadResult.mediaId,
+        mediaEncrypted: true,
+        fileSize: uploadResult.originalSize,
+        voiceDuration: duration,
+      });
+    } catch (err: any) {
+      setMediaError(err?.message || "Failed to encrypt and send voice message.");
     } finally {
       setIsUploading(false);
     }
@@ -2193,7 +3184,7 @@ Keep it concise, professional, and directly useful.`;
     setMediaError(null);
   };
 
-  // Upload and send all pending files with overall and per-file progress tracking
+  // Encrypt client-side, upload, and send all pending files with overall and per-file progress tracking
   const uploadAndSendPendingFiles = async () => {
     if (pendingFiles.length === 0 || !selectedChat) return;
     const filesToUpload = [...pendingFiles];
@@ -2205,55 +3196,41 @@ Keep it concise, professional, and directly useful.`;
     setUploadProgress({ current: 1, total: filesToUpload.length, percent: 0 });
 
     try {
+      const { senderDev, effectiveRecipientDevices, resolvedChatId } =
+        await resolveEncryptionContextForChat();
+
       for (let i = 0; i < filesToUpload.length; i++) {
         const item = filesToUpload[i];
+        const mime = item.file.type || "application/octet-stream";
+        const mediaType: "image" | "voice" | "file" = mime.startsWith("image/")
+          ? "image"
+          : mime.startsWith("audio/")
+          ? "voice"
+          : "file";
 
-        const uploadResult = await new Promise<{
-          fileUrl: string;
-          fileName: string;
-          fileSize: number;
-          type: "image" | "voice" | "file";
-        }>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          const formData = new FormData();
-          formData.append("file", item.file);
-
-          xhr.upload.addEventListener("progress", (event) => {
-            if (event.lengthComputable) {
-              const filePercent = event.loaded / event.total;
-              const overallPercent = Math.round(((i + filePercent) / filesToUpload.length) * 100);
-              setUploadProgress({
-                current: i + 1,
-                total: filesToUpload.length,
-                percent: Math.min(overallPercent, 99),
-              });
-            }
-          });
-
-          xhr.addEventListener("load", () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-              try {
-                const response = JSON.parse(xhr.responseText);
-                resolve(response);
-              } catch {
-                reject(new Error("Failed to parse server upload response."));
-              }
-            } else {
-              try {
-                const err = JSON.parse(xhr.responseText);
-                reject(new Error(err.message || `Upload failed with status ${xhr.status}`));
-              } catch {
-                reject(new Error(`Upload failed with status ${xhr.status}`));
-              }
-            }
-          });
-
-          xhr.addEventListener("error", () => {
-            reject(new Error("Upload failed due to a network error."));
-          });
-
-          xhr.open("POST", "/api/upload");
-          xhr.send(formData);
+        const uploadResult = await encryptAndUploadMedia({
+          file: item.file,
+          fileName: item.file.name || "attachment",
+          mimeType: mime,
+          mediaType,
+          chatId: resolvedChatId,
+          receiverId: selectedChat.isGroup ? undefined : selectedChat.otherUser?._id,
+          targetDevices: effectiveRecipientDevices,
+          senderDevice: {
+            deviceId: senderDev.deviceId,
+            userId: session?.user?.id,
+            publicKey: senderDev.publicKeyJwk,
+          },
+          onProgress: (filePct) => {
+            const overallPercent = Math.round(
+              ((i + filePct / 100) / filesToUpload.length) * 100
+            );
+            setUploadProgress({
+              current: i + 1,
+              total: filesToUpload.length,
+              percent: Math.min(overallPercent, 99),
+            });
+          },
         });
 
         // Revoke object URL
@@ -2261,19 +3238,21 @@ Keep it concise, professional, and directly useful.`;
           URL.revokeObjectURL(item.previewUrl);
         }
 
-        // Send the message into chat (caption attached to first file)
+        // Send the encrypted media message reference into chat (caption attached to first file)
         const fileCaption = i === 0 ? caption : "";
         await dispatchMessage({
           content: fileCaption,
-          type: uploadResult.type,
-          fileUrl: uploadResult.fileUrl,
-          fileName: uploadResult.fileName,
-          fileSize: uploadResult.fileSize,
+          type: uploadResult.mediaType,
+          mediaId: uploadResult.mediaId,
+          mediaEncrypted: true,
+          fileSize: uploadResult.originalSize,
         });
       }
     } catch (err: unknown) {
-      console.error("Upload error:", err);
-      setMediaError(err instanceof Error ? err.message : "Failed to upload file(s).");
+      console.error("Encrypted upload error:", err);
+      setMediaError(
+        err instanceof Error ? err.message : "Failed to encrypt and upload file(s)."
+      );
     } finally {
       setIsUploading(false);
       setUploadProgress(null);
@@ -2618,7 +3597,7 @@ Keep it concise, professional, and directly useful.`;
           maxWidth: isDesktop ? `${sidebarWidth}px` : undefined,
         }}
         className={`
-        flex-shrink-0 bg-white border-r border-gray-200 dark:bg-zinc-950 dark:border-zinc-800 flex flex-col h-full relative
+        flex-shrink-0 bg-white border-r border-gray-200 dark:bg-zinc-950 dark:border-zinc-800 midnight:bg-[#000000] midnight:border-white/10 flex flex-col h-full relative
         ${
           mobileView === "sidebar"
             ? "flex w-full md:w-auto"
@@ -2639,7 +3618,7 @@ Keep it concise, professional, and directly useful.`;
                     type="text"
                     value={searchQuery}
                     onChange={(e) => handleSearch(e.target.value)}
-                    placeholder="Search..."
+                    placeholder="Search by @username..."
                     className="flex-1 bg-gray-100 dark:bg-zinc-800 rounded-lg px-3 py-2 text-sm outline-none dark:text-white"
                   />
                   {searchQuery && (
@@ -2699,7 +3678,7 @@ Keep it concise, professional, and directly useful.`;
                   className="flex items-center gap-2 bg-gray-100 dark:bg-zinc-800 rounded-lg px-3 py-2 cursor-pointer"
                 >
                   <Search className="h-4 w-4 text-gray-400" />
-                  <span className="text-sm text-gray-400">Search or start new chat</span>
+                  <span className="text-sm text-gray-400">Search by @username or chat</span>
                 </div>
               </div>
             )}
@@ -2714,6 +3693,7 @@ Keep it concise, professional, and directly useful.`;
                         id: session.user.id || "me",
                         name: session.user.name || "User",
                         email: session.user.email || "",
+                        username: session.user.username || null,
                         image: session.user.image,
                         plan: "E2EE",
                       },
@@ -2722,7 +3702,14 @@ Keep it concise, professional, and directly useful.`;
                     align="left"
                     triggerClassName="w-full justify-between"
                     theme={theme as AccountTheme}
-                    onThemeChange={(newTheme) => setTheme(newTheme)}
+                    onThemeChange={(newTheme) => {
+                      setTheme(newTheme);
+                      fetch("/api/users/settings", {
+                        method: "PATCH",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ theme: newTheme }),
+                      }).catch(() => {});
+                    }}
                     items={[
                       {
                         label: "Change Avatar",
@@ -2763,18 +3750,23 @@ Keep it concise, professional, and directly useful.`;
                     </div>
                   )}
                   {!searchLoading && searchResults.users.length === 0 && searchResults.messages.length === 0 && searchQuery && (
-                    <p className="text-center text-sm text-gray-400 py-8">No results found</p>
+                    <div className="py-8 px-4 text-center">
+                      <p className="text-sm font-medium text-gray-500 dark:text-zinc-400">No user found</p>
+                      <p className="text-xs text-gray-400 dark:text-zinc-500 mt-1">
+                        Users can only be found by their exact @username handle.
+                      </p>
+                    </div>
                   )}
                   
                   {/* Users Results */}
                   {searchResults.users.length > 0 && (
                     <div className="py-2">
-                      <p className="px-4 py-1 text-xs font-bold text-gray-500 uppercase tracking-wider">Contacts</p>
+                      <p className="px-4 py-1 text-xs font-bold text-gray-500 uppercase tracking-wider">Users found</p>
                       {searchResults.users.map((user) => (
                         <button
                           key={user._id}
                           onClick={() => openChatWithUser(user)}
-                          className="w-full flex items-center gap-3 p-3 hover:bg-gray-50 dark:hover:bg-zinc-900/50 transition-colors"
+                          className="w-full flex items-center gap-3 p-3 hover:bg-gray-50 dark:hover:bg-zinc-900/50 transition-colors cursor-pointer"
                         >
                           <UserAvatar
                             image={user.image}
@@ -2782,9 +3774,11 @@ Keep it concise, professional, and directly useful.`;
                             className="w-10 h-10"
                             variant="gray"
                           />
-                          <div className="text-left">
-                            <p className="text-sm font-semibold text-gray-900 dark:text-white">{user.name}</p>
-                            <p className="text-xs text-gray-400">{user.email}</p>
+                          <div className="text-left min-w-0 flex-1">
+                            <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">{user.name}</p>
+                            <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 truncate">
+                              @{user.username || "unknown"}
+                            </p>
                           </div>
                         </button>
                       ))}
@@ -2896,9 +3890,21 @@ Keep it concise, professional, and directly useful.`;
                         </div>
                         <div className="flex-1 min-w-0 text-left">
                           <div className="flex justify-between items-baseline">
-                            <p className={`${densityStyles.titleSize} text-gray-900 dark:text-white truncate`}>
-                              {chat.chatName}
-                            </p>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <p className={`${densityStyles.titleSize} text-gray-900 dark:text-white truncate`}>
+                                {chat.chatName}
+                              </p>
+                              {chat.isRequest && (
+                                <span className="px-1.5 py-0.2 rounded-md bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-[9px] font-bold shrink-0">
+                                  Request
+                                </span>
+                              )}
+                              {chat.isPendingSender && (
+                                <span className="px-1.5 py-0.2 rounded-md bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 text-[9px] font-medium shrink-0">
+                                  Pending
+                                </span>
+                              )}
+                            </div>
                             {chat.latestMessage?.createdAt && (
                               <span className={`${densityStyles.timeSize} flex-shrink-0 ml-2 ${
                                 chat.unreadCount > 0 ? "text-blue-600 font-semibold" : "text-gray-400 dark:text-zinc-500"
@@ -3198,7 +4204,7 @@ Keep it concise, professional, and directly useful.`;
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={`
-          flex-1 min-w-0 flex flex-col bg-[#F0F2F5] dark:bg-[#0B141A] relative h-full overflow-hidden
+          flex-1 min-w-0 flex flex-col bg-[#F0F2F5] dark:bg-[#0B141A] midnight:bg-[#000000] relative h-full overflow-hidden
           ${
             mobileView === "chat"
               ? "flex w-full md:w-auto md:flex-1"
@@ -3217,7 +4223,7 @@ Keep it concise, professional, and directly useful.`;
         {selectedChat ? (
           <Fragment>
             {/* Chat Header */}
-            <div className="h-14 md:h-16 bg-white flex flex-col justify-center px-3 md:px-6 border-b border-gray-200 dark:bg-zinc-900 dark:border-zinc-800 shadow-sm z-10 relative flex-shrink-0 min-w-0">
+            <div className="h-14 md:h-16 bg-white flex flex-col justify-center px-3 md:px-6 border-b border-gray-200 dark:bg-zinc-900 dark:border-zinc-800 midnight:bg-[#050507] midnight:border-white/10 shadow-sm z-10 relative flex-shrink-0 min-w-0">
               {selectedChat.isAi ? (
                 <div className="flex items-center justify-between w-full min-w-0 gap-2">
                   <div className="flex items-center gap-2 md:gap-3 min-w-0 flex-1">
@@ -3332,6 +4338,11 @@ Keep it concise, professional, and directly useful.`;
                     <div>
                       <h2 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-1.5 flex-wrap">
                         <span>{selectedChat.chatName}</span>
+                        {!selectedChat.isGroup && selectedChat.otherUser?.username && (
+                          <span className="text-xs text-blue-600 dark:text-blue-400 font-semibold shrink-0">
+                            @{selectedChat.otherUser.username}
+                          </span>
+                        )}
                         {(recipientPublicKey || targetRecipientDevices.length > 0) && (
                           <span className="text-[10px] text-green-600 bg-green-50 dark:bg-green-950/20 px-1.5 py-0.5 rounded-md font-medium flex items-center gap-0.5" title="End-to-End Encrypted (v3.0 Multi-Device)">
                             🔒 E2EE v3.0
@@ -3359,133 +4370,510 @@ Keep it concise, professional, and directly useful.`;
                     </div>
                   </div>
                   <div className="flex items-center gap-0.5 md:gap-1">
-                    {/* Block / Unblock Button (only for 1-to-1 chats) */}
-                    {!selectedChat.isGroup && selectedChat.otherUser?._id && (
-                      <button
-                        onClick={async () => {
-                          const isBlocked = blockedUsers.includes(selectedChat.otherUser._id);
-                          const method = isBlocked ? "DELETE" : "POST";
-                          const res = await fetch(
-                            isBlocked
-                              ? `/api/users/block?userId=${selectedChat.otherUser._id}`
-                              : "/api/users/block",
-                            {
-                              method,
-                              headers: { "Content-Type": "application/json" },
-                              body: isBlocked ? undefined : JSON.stringify({ userId: selectedChat.otherUser._id }),
-                            }
-                          );
-                          if (res.ok) {
-                            setBlockedUsers((prev) =>
-                              isBlocked
-                                ? prev.filter((id) => id !== selectedChat.otherUser._id)
-                                : [...prev, selectedChat.otherUser._id]
-                            );
-                          }
-                        }}
-                        className={`p-2 transition-colors ${
-                          blockedUsers.includes(selectedChat.otherUser._id)
-                            ? "text-red-600 hover:text-red-700"
-                            : "text-gray-500 hover:text-red-500"
-                        }`}
-                        title={blockedUsers.includes(selectedChat.otherUser._id) ? "Unblock user" : "Block user"}
-                      >
-                        <UserX className="h-5 w-5" />
-                      </button>
-                    )}
-                    {/* Audio Call */}
+                    {/* Audio Call Quick Button */}
                     <button
+                      disabled={!selectedChat.isGroup && (selectedChat.status === "pending" || selectedChat.status === "declined")}
                       onClick={() => {
+                        if (!selectedChat.isGroup && selectedChat.status === "pending") {
+                          alert("Calls are unavailable until the chat request is accepted.");
+                          return;
+                        }
                         if (selectedChat.isGroup) {
                           window.dispatchEvent(new CustomEvent("zline:initiate_group_call", { detail: { chatId: selectedChat._id, groupName: selectedChat.chatName, callType: "audio" } }));
                         } else {
                           window.dispatchEvent(new CustomEvent("zline:initiate_call", { detail: { calleeId: selectedChat.otherUser?._id, calleeName: selectedChat.chatName, callType: "audio" } }));
                         }
                       }}
-                      className="p-2 text-gray-500 hover:text-green-600 transition-colors"
-                      title="Audio call"
+                      className="p-2 text-gray-500 hover:text-green-600 dark:text-zinc-400 dark:hover:text-green-400 transition-colors disabled:opacity-35 disabled:cursor-not-allowed rounded-lg hover:bg-gray-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      title={!selectedChat.isGroup && selectedChat.status === "pending" ? "Calls disabled until chat request is accepted" : "Audio call"}
                     >
                       <Phone className="h-5 w-5" />
                     </button>
-                    {/* Video Call */}
+
+                    {/* Video Call Quick Button */}
                     <button
+                      disabled={!selectedChat.isGroup && (selectedChat.status === "pending" || selectedChat.status === "declined")}
                       onClick={() => {
+                        if (!selectedChat.isGroup && selectedChat.status === "pending") {
+                          alert("Calls are unavailable until the chat request is accepted.");
+                          return;
+                        }
                         if (selectedChat.isGroup) {
                           window.dispatchEvent(new CustomEvent("zline:initiate_group_call", { detail: { chatId: selectedChat._id, groupName: selectedChat.chatName, callType: "video" } }));
                         } else {
                           window.dispatchEvent(new CustomEvent("zline:initiate_call", { detail: { calleeId: selectedChat.otherUser?._id, calleeName: selectedChat.chatName, callType: "video" } }));
                         }
                       }}
-                      className="p-2 text-gray-500 hover:text-blue-600 transition-colors"
-                      title="Video call"
+                      className="p-2 text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors disabled:opacity-35 disabled:cursor-not-allowed rounded-lg hover:bg-gray-100 dark:hover:bg-zinc-800 cursor-pointer"
+                      title={!selectedChat.isGroup && selectedChat.status === "pending" ? "Calls disabled until chat request is accepted" : "Video call"}
                     >
                       <Video className="h-5 w-5" />
                     </button>
-                    {/* Pinned Messages Panel Toggle */}
-                    <button
-                      onClick={() => setShowPinnedPanel(true)}
-                      className="p-2 text-gray-500 hover:text-orange-500 transition-colors relative"
-                      title="Pinned messages"
-                    >
-                      <Pin className="h-5 w-5" />
-                      {selectedChat.pinnedMessages?.length > 0 && (
-                        <span className="absolute top-1 right-1 bg-orange-500 text-white rounded-full text-[8px] w-3.5 h-3.5 flex items-center justify-center font-bold">
-                          {selectedChat.pinnedMessages.length}
-                        </span>
+
+                    {/* Consolidated Chat Options Dropdown Menu */}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowChatMenu(!showChatMenu);
+                          setChatMenuView("menu");
+                        }}
+                        className={`p-2 transition-colors rounded-lg cursor-pointer ${
+                          showChatMenu
+                            ? "text-blue-600 bg-blue-50 dark:bg-blue-950/40"
+                            : "text-gray-500 hover:text-gray-700 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800"
+                        }`}
+                        title="Chat options"
+                        aria-label="More chat options"
+                      >
+                        <MoreVertical className="h-5 w-5" />
+                      </button>
+
+                      {showChatMenu && (
+                        <>
+                          <div
+                            className="fixed inset-0 z-40"
+                            onClick={() => setShowChatMenu(false)}
+                          />
+                          <div className="absolute right-0 top-full mt-2 w-72 sm:w-80 bg-white dark:bg-zinc-900 border border-gray-200 dark:border-zinc-800 rounded-2xl shadow-2xl z-50 overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+                            {chatMenuView === "menu" ? (
+                              <div className="p-1.5 divide-y divide-gray-100 dark:divide-zinc-800">
+                                {/* Calling actions */}
+                                <div className="py-1">
+                                  <button
+                                    type="button"
+                                    disabled={!selectedChat.isGroup && (selectedChat.status === "pending" || selectedChat.status === "declined")}
+                                    onClick={() => {
+                                      setShowChatMenu(false);
+                                      if (!selectedChat.isGroup && selectedChat.status === "pending") {
+                                        alert("Calls are unavailable until the chat request is accepted.");
+                                        return;
+                                      }
+                                      if (selectedChat.isGroup) {
+                                        window.dispatchEvent(new CustomEvent("zline:initiate_group_call", { detail: { chatId: selectedChat._id, groupName: selectedChat.chatName, callType: "audio" } }));
+                                      } else {
+                                        window.dispatchEvent(new CustomEvent("zline:initiate_call", { detail: { calleeId: selectedChat.otherUser?._id, calleeName: selectedChat.chatName, callType: "audio" } }));
+                                      }
+                                    }}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-green-50 dark:bg-green-950/40 text-green-600 dark:text-green-400">
+                                        <Phone className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white">Voice Call</p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">Audio call with E2EE</p>
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={!selectedChat.isGroup && (selectedChat.status === "pending" || selectedChat.status === "declined")}
+                                    onClick={() => {
+                                      setShowChatMenu(false);
+                                      if (!selectedChat.isGroup && selectedChat.status === "pending") {
+                                        alert("Calls are unavailable until the chat request is accepted.");
+                                        return;
+                                      }
+                                      if (selectedChat.isGroup) {
+                                        window.dispatchEvent(new CustomEvent("zline:initiate_group_call", { detail: { chatId: selectedChat._id, groupName: selectedChat.chatName, callType: "video" } }));
+                                      } else {
+                                        window.dispatchEvent(new CustomEvent("zline:initiate_call", { detail: { calleeId: selectedChat.otherUser?._id, calleeName: selectedChat.chatName, callType: "video" } }));
+                                      }
+                                    }}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400">
+                                        <Video className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white">Video Call</p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">Encrypted video stream</p>
+                                      </div>
+                                    </div>
+                                  </button>
+                                </div>
+
+                                {/* Discovery & Content */}
+                                <div className="py-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowChatMenu(false);
+                                      setLocalSearchMode(true);
+                                    }}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-gray-100 dark:bg-zinc-800 text-gray-600 dark:text-zinc-300">
+                                        <Search className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white">Search in Chat</p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">Find messages and media</p>
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowChatMenu(false);
+                                      setShowPinnedPanel(true);
+                                    }}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-600 dark:text-amber-400">
+                                        <Pin className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
+                                          <span>Pinned Messages</span>
+                                          {selectedChat.pinnedMessages?.length > 0 && (
+                                            <span className="px-1.5 py-0.2 rounded-full bg-amber-500 text-white text-[9px] font-bold">
+                                              {selectedChat.pinnedMessages.length}
+                                            </span>
+                                          )}
+                                        </p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">View pinned bookmarks</p>
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  {!selectedChat.isAi && messages.length >= 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowChatMenu(false);
+                                        handleCatchMeUp();
+                                      }}
+                                      className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                    >
+                                      <div className="flex items-center gap-2.5">
+                                        <div className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400">
+                                          <Sparkles className="w-4 h-4" />
+                                        </div>
+                                        <div>
+                                          <p className="font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
+                                            <span>Catch Me Up</span>
+                                            <span className="px-1.5 py-0.2 rounded bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold">
+                                              AI
+                                            </span>
+                                          </p>
+                                          <p className="text-[10px] text-gray-400 dark:text-zinc-500">Summary of recent messages</p>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowChatMenu(false);
+                                      handleExportChat();
+                                    }}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400">
+                                        <Download className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white">Export Chat History</p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">Download decrypted transcript</p>
+                                      </div>
+                                    </div>
+                                  </button>
+
+                                  {!selectedChat.isAi && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setShowChatMenu(false);
+                                        setShowTimerModal(true);
+                                      }}
+                                      className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                    >
+                                      <div className="flex items-center gap-2.5">
+                                        <div className="p-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400">
+                                          <Clock className="w-4 h-4" />
+                                        </div>
+                                        <div>
+                                          <p className="font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
+                                            <span>Disappearing Messages</span>
+                                            <span className="px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold">
+                                              ⏱️ {formatTimerLabel(selectedChat.disappearingTimer)}
+                                            </span>
+                                          </p>
+                                          <p className="text-[10px] text-gray-400 dark:text-zinc-500">Configure ephemeral retention</p>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => setChatMenuView("sizing")}
+                                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-2.5">
+                                      <div className="p-1.5 rounded-lg bg-purple-50 dark:bg-purple-950/40 text-purple-600 dark:text-purple-400">
+                                        <SlidersHorizontal className="w-4 h-4" />
+                                      </div>
+                                      <div>
+                                        <p className="font-semibold text-gray-900 dark:text-white">Display & Sizing</p>
+                                        <p className="text-[10px] text-gray-400 dark:text-zinc-500">
+                                          {chatFontSize.toUpperCase()} font • {chatListDensity} list
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <ChevronRight className="w-4 h-4 text-gray-400" />
+                                  </button>
+                                </div>
+
+                                {/* Block / Unblock Contact (1-on-1 only) */}
+                                {!selectedChat.isGroup && selectedChat.otherUser?._id && (
+                                  <div className="py-1">
+                                    <button
+                                      type="button"
+                                      onClick={async () => {
+                                        setShowChatMenu(false);
+                                        const isBlocked = blockedUsers.includes(selectedChat.otherUser._id);
+                                        const method = isBlocked ? "DELETE" : "POST";
+                                        const res = await fetch(
+                                          isBlocked
+                                            ? `/api/users/block?userId=${selectedChat.otherUser._id}`
+                                            : "/api/users/block",
+                                          {
+                                            method,
+                                            headers: { "Content-Type": "application/json" },
+                                            body: isBlocked ? undefined : JSON.stringify({ userId: selectedChat.otherUser._id }),
+                                          }
+                                        );
+                                        if (res.ok) {
+                                          setBlockedUsers((prev) =>
+                                            isBlocked
+                                              ? prev.filter((id) => id !== selectedChat.otherUser._id)
+                                              : [...prev, selectedChat.otherUser._id]
+                                          );
+                                        }
+                                      }}
+                                      className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-left text-xs font-medium transition-colors cursor-pointer ${
+                                        blockedUsers.includes(selectedChat.otherUser._id)
+                                          ? "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
+                                          : "text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2.5">
+                                        <div className={`p-1.5 rounded-lg ${
+                                          blockedUsers.includes(selectedChat.otherUser._id)
+                                            ? "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400"
+                                            : "bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400"
+                                        }`}>
+                                          <UserX className="w-4 h-4" />
+                                        </div>
+                                        <div>
+                                          <p className="font-semibold">
+                                            {blockedUsers.includes(selectedChat.otherUser._id) ? "Unblock Contact" : "Block Contact"}
+                                          </p>
+                                          <p className="text-[10px] text-gray-400 dark:text-zinc-500">
+                                            {blockedUsers.includes(selectedChat.otherUser._id)
+                                              ? "Allow calls and messages"
+                                              : "Prevent unwanted calls & messages"}
+                                          </p>
+                                        </div>
+                                      </div>
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              /* Sub-view: Display & Sizing Controls */
+                              <div className="p-4 space-y-3.5">
+                                <div className="flex items-center justify-between pb-2 border-b border-gray-100 dark:border-zinc-800">
+                                  <button
+                                    type="button"
+                                    onClick={() => setChatMenuView("menu")}
+                                    className="flex items-center gap-1 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                  >
+                                    <ArrowLeft className="w-3.5 h-3.5" />
+                                    <span>Back</span>
+                                  </button>
+                                  <span className="text-xs font-bold text-gray-900 dark:text-white uppercase tracking-wider">
+                                    Display & Sizing
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowChatMenu(false)}
+                                    className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-zinc-300 rounded-lg cursor-pointer"
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                {/* Message Font Size */}
+                                <div>
+                                  <div className="flex items-center justify-between mb-1.5">
+                                    <span className="text-xs font-medium text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
+                                      <Type className="w-3.5 h-3.5 text-gray-500" /> Chat Text Size
+                                    </span>
+                                    <span className="text-[10px] uppercase font-bold text-blue-600 dark:text-blue-400">
+                                      {chatFontSize}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-4 gap-1.5 bg-gray-100 dark:bg-zinc-800 p-1 rounded-xl">
+                                    {(["sm", "md", "lg", "xl"] as const).map((s) => (
+                                      <button
+                                        key={s}
+                                        type="button"
+                                        onClick={() => {
+                                          setChatFontSize(s);
+                                          try {
+                                            localStorage.setItem("zline_chat_font_size", s);
+                                            window.dispatchEvent(new CustomEvent("zline:chat_size_changed", { detail: { fontSize: s } }));
+                                          } catch {}
+                                        }}
+                                        className={`py-1.5 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
+                                          chatFontSize === s
+                                            ? "bg-white dark:bg-zinc-700 text-blue-600 dark:text-white shadow-xs"
+                                            : "text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-white"
+                                        }`}
+                                      >
+                                        {s.toUpperCase()}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {/* Chat List Density */}
+                                <div>
+                                  <div className="flex items-center justify-between mb-1.5">
+                                    <span className="text-xs font-medium text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
+                                      <SlidersHorizontal className="w-3.5 h-3.5 text-gray-500" /> List Density
+                                    </span>
+                                    <span className="text-[10px] capitalize font-bold text-blue-600 dark:text-blue-400">
+                                      {chatListDensity}
+                                    </span>
+                                  </div>
+                                  <div className="grid grid-cols-3 gap-1.5 bg-gray-100 dark:bg-zinc-800 p-1 rounded-xl">
+                                    {(["compact", "normal", "spacious"] as const).map((d) => (
+                                      <button
+                                        key={d}
+                                        type="button"
+                                        onClick={() => {
+                                          setChatListDensity(d);
+                                          try {
+                                            localStorage.setItem("zline_chat_list_density", d);
+                                            window.dispatchEvent(new CustomEvent("zline:chat_size_changed", { detail: { density: d } }));
+                                          } catch {}
+                                        }}
+                                        className={`py-1.5 text-xs font-semibold capitalize rounded-lg transition-all cursor-pointer ${
+                                          chatListDensity === d
+                                            ? "bg-white dark:bg-zinc-700 text-blue-600 dark:text-white shadow-xs"
+                                            : "text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-white"
+                                        }`}
+                                      >
+                                        {d}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                {/* Chat List Sidebar Width (Desktop) */}
+                                <div className="hidden md:block pt-1">
+                                  <div className="flex items-center justify-between mb-1.5">
+                                    <span className="text-xs font-medium text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
+                                      <Columns className="w-3.5 h-3.5 text-gray-500" /> Sidebar Width
+                                    </span>
+                                    <span className="text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400">
+                                      {sidebarWidth}px
+                                    </span>
+                                  </div>
+                                  <input
+                                    type="range"
+                                    min={260}
+                                    max={560}
+                                    step={10}
+                                    value={sidebarWidth}
+                                    onChange={(e) => {
+                                      const w = parseInt(e.target.value, 10);
+                                      setSidebarWidth(w);
+                                      try {
+                                        localStorage.setItem("zline_sidebar_width", w.toString());
+                                        window.dispatchEvent(new CustomEvent("zline:chat_size_changed", { detail: { sidebarWidth: w } }));
+                                      } catch {}
+                                    }}
+                                    className="w-full h-1.5 bg-gray-200 dark:bg-zinc-700 rounded-lg appearance-none cursor-pointer accent-blue-600"
+                                  />
+                                  <div className="flex gap-1 pt-1.5">
+                                    {[
+                                      { label: "Compact", w: 280 },
+                                      { label: "Default", w: 360 },
+                                      { label: "Wide", w: 460 },
+                                    ].map((preset) => (
+                                      <button
+                                        key={preset.label}
+                                        type="button"
+                                        onClick={() => {
+                                          setSidebarWidth(preset.w);
+                                          try {
+                                            localStorage.setItem("zline_sidebar_width", preset.w.toString());
+                                            window.dispatchEvent(new CustomEvent("zline:chat_size_changed", { detail: { sidebarWidth: preset.w } }));
+                                          } catch {}
+                                        }}
+                                        className={`flex-1 py-1 text-[10px] font-semibold rounded-lg border transition-colors cursor-pointer ${
+                                          sidebarWidth === preset.w
+                                            ? "bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-700"
+                                            : "bg-white dark:bg-zinc-800 text-gray-600 dark:text-zinc-400 border-gray-200 dark:border-zinc-700 hover:bg-gray-50"
+                                        }`}
+                                      >
+                                        {preset.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </>
                       )}
-                    </button>
-                    {/* Search */}
-                    <button 
-                      onClick={() => setLocalSearchMode(true)}
-                      className="p-2 text-gray-500 hover:text-blue-600 transition-colors" 
-                      title="Search in chat"
-                    >
-                      <Search className="h-5 w-5" />
-                    </button>
-                    {/* Catch Me Up (AI Briefing) */}
-                    {!selectedChat.isAi && messages.length >= 2 && (
-                      <button
-                        type="button"
-                        onClick={handleCatchMeUp}
-                        className="p-2 text-indigo-600 dark:text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 rounded-lg transition-colors cursor-pointer"
-                        title="Catch Me Up — AI Conversation Summary & Action Items"
-                        aria-label="Catch Me Up AI Summary"
-                      >
-                        <Sparkles className="h-5 w-5" />
-                      </button>
-                    )}
-                    {/* Export Chat */}
-                    <button
-                      type="button"
-                      onClick={handleExportChat}
-                      className="p-2 text-gray-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 transition-colors cursor-pointer"
-                      title="Export Chat History (Download Decrypted Conversation)"
-                    >
-                      <Download className="h-5 w-5" />
-                    </button>
-                    {/* Disappearing Timer */}
-                    {!selectedChat.isAi && (
-                      <button
-                        type="button"
-                        onClick={() => setShowTimerModal(true)}
-                        className="p-2 text-gray-500 hover:text-indigo-600 dark:text-zinc-400 dark:hover:text-indigo-400 transition-colors cursor-pointer"
-                        title="Disappearing Messages Timer"
-                      >
-                        <Clock className="h-5 w-5" />
-                      </button>
-                    )}
-                    {/* Display & Sizing Popover */}
-                    {renderSizeControlsPopover()}
+                    </div>
                   </div>
                 </div>
               )}
             </div>
 
             {/* Messages — scrollable area with momentum scrolling on iOS */}
-            <div 
+            <div
               ref={messagesContainerRef}
+              onScroll={(e) => {
+                if (
+                  e.currentTarget.scrollTop < 80 &&
+                  hasMoreMessages &&
+                  !loadingOlderMessages &&
+                  !selectedChat?.isAi
+                ) {
+                  loadOlderMessages();
+                }
+              }}
               className="flex-1 overflow-y-auto overflow-x-hidden p-3 md:p-6 space-y-3 scroll-touch min-w-0"
             >
+              {!selectedChat?.isAi && hasMoreMessages && (
+                <div className="flex justify-center py-1">
+                  <button
+                    type="button"
+                    onClick={() => loadOlderMessages()}
+                    disabled={loadingOlderMessages}
+                    className="text-[11px] px-3 py-1 rounded-full bg-gray-100 dark:bg-zinc-800/80 text-gray-500 dark:text-zinc-400 hover:bg-gray-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {loadingOlderMessages ? "Loading older messages..." : "Load older messages"}
+                  </button>
+                </div>
+              )}
               {filteredMessages.map((message, index) => {
                 const isMe = message.sender === session?.user?.id || message.sender?._id === session?.user?.id;
                 const isHighlighted = localSearchQuery.trim() &&
@@ -3689,69 +5077,16 @@ Keep it concise, professional, and directly useful.`;
                           </div>
                         )}
 
-                        {/* Image */}
-                        {message.type === "image" && message.fileUrl && !isExpired && (
-                          <div className="relative">
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={message.fileUrl}
-                              alt={message.fileName || "Image"}
-                              className="max-w-[260px] max-h-[260px] object-cover w-full"
-                            />
-                            <a
-                              href={message.fileUrl}
-                              download={message.fileName || "image"}
-                              className="absolute top-2 right-2 bg-black/50 rounded-full p-1 hover:bg-black/70 transition-colors"
-                              title="Download"
-                            >
-                              <Download className="w-3.5 h-3.5 text-white" />
-                            </a>
-                          </div>
-                        )}
-
-                        {/* File */}
-                        {message.type === "file" && message.fileUrl && !isExpired && (
-                          <div className="px-4 py-3 flex items-center gap-3">
-                            <div className={`w-9 h-9 rounded-full flex items-center justify-center flex-shrink-0 ${
-                              isMe ? "bg-blue-500" : "bg-gray-100 dark:bg-zinc-700"
-                            }`}>
-                              {getFileIcon(message.fileName || "File")}
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <p className="text-xs font-medium truncate">{message.fileName || "File"}</p>
-                              {message.fileSize && (
-                                <p className={`text-[10px] ${isMe ? "text-blue-200" : "text-gray-400 dark:text-zinc-400"}`}>
-                                  {(message.fileSize / (1024 * 1024)).toFixed(2)} MB
-                                </p>
-                              )}
-                            </div>
-                            <a
-                              href={message.fileUrl}
-                              download={message.fileName || "file"}
-                              className={`flex-shrink-0 p-1.5 rounded-full ${
-                                isMe ? "bg-blue-500 hover:bg-blue-400" : "bg-gray-100 hover:bg-gray-200 dark:bg-zinc-700 dark:hover:bg-zinc-600"
-                              } transition-colors`}
-                              title="Download"
-                            >
-                              <Download className={`w-3.5 h-3.5 ${isMe ? "text-white" : "text-gray-600 dark:text-zinc-300"}`} />
-                            </a>
-                          </div>
-                        )}
-
-                        {/* Custom Voice Player */}
-                        {message.type === "voice" && message.fileUrl && !isExpired && (
-                          <VoicePlayer
-                            src={message.fileUrl}
-                            duration={message.voiceDuration}
+                        {/* Encrypted Object Storage Media & Backward-Compatible Legacy Media */}
+                        {message.type !== "text" && message.type !== "poll" && (
+                          <EncryptedMediaView
+                            message={message}
+                            isExpired={Boolean(isExpired)}
                             isMe={isMe}
+                            localDevice={localDevice}
+                            currentUserId={session?.user?.id}
+                            getFileIcon={getFileIcon}
                           />
-                        )}
-
-                        {/* Expired media placeholder */}
-                        {message.type !== "text" && isExpired && (
-                          <div className="px-4 py-3 opacity-50 italic text-xs">
-                            {message.type === "image" ? "📷" : message.type === "voice" ? "🎤" : "📎"} This media has expired
-                          </div>
                         )}
 
                         {/* Text content */}
@@ -3840,16 +5175,63 @@ Keep it concise, professional, and directly useful.`;
                             <span>{message.createdAt ? format(new Date(message.createdAt), "HH:mm") : ""}</span>
                             {message.isEdited && <span className="italic">edited</span>}
                             {isMe && (() => {
-                              const readEntry = message.readBy?.find((r: any) => {
-                                const rId = typeof r.userId === 'object' && r.userId !== null ? r.userId._id : r.userId;
-                                return rId?.toString() === selectedChat?.otherUser?._id?.toString();
-                              });
-                              const readAtStr = readEntry?.readAt ? format(new Date(readEntry.readAt), "HH:mm, dd/MM") : "";
+                              if (message._offlineQueued || message.status === "queued") {
+                                return (
+                                  <span className="ml-0.5 cursor-help" title="Queued offline — will retry automatically">
+                                    <Clock className="w-3 h-3 animate-pulse opacity-80" />
+                                  </span>
+                                );
+                              }
+                              if (message.status === "failed") {
+                                return (
+                                  <span className="ml-0.5 text-red-300 font-semibold cursor-help" title={message._failedError || "Failed to send"}>
+                                    !
+                                  </span>
+                                );
+                              }
+
+                              const myUserIdStr = String(session?.user?.id || "");
+                              const recipientReads = (message.readBy || []).filter(
+                                (r: any) => extractEntityId(r.userId) && extractEntityId(r.userId) !== myUserIdStr
+                              );
+
+                              let statusTooltip =
+                                message.status === "seen" ? "Seen" : message.status === "delivered" ? "Delivered" : "Sent";
+
+                              if (selectedChat?.isGroup) {
+                                const totalRecipients = Math.max(
+                                  0,
+                                  (selectedChat.users || []).filter((u: any) => extractEntityId(u) !== myUserIdStr).length
+                                );
+                                if (recipientReads.length > 0) {
+                                  const readerDetails = recipientReads
+                                    .map((r: any) => {
+                                      const rId = extractEntityId(r.userId);
+                                      const userObj =
+                                        typeof r.userId === "object" && r.userId !== null && r.userId.name
+                                          ? r.userId
+                                          : (selectedChat.users || []).find((u: any) => extractEntityId(u) === rId);
+                                      const name = userObj?.name || "Member";
+                                      const t = r.readAt ? format(new Date(r.readAt), "HH:mm") : "";
+                                      return t ? `${name} (${t})` : name;
+                                    })
+                                    .join(", ");
+                                  statusTooltip =
+                                    totalRecipients > 0
+                                      ? `Read by ${recipientReads.length}/${totalRecipients}: ${readerDetails}`
+                                      : `Read by: ${readerDetails}`;
+                                }
+                              } else {
+                                const readEntry = recipientReads.find(
+                                  (r: any) => extractEntityId(r.userId) === String(selectedChat?.otherUser?._id || "")
+                                );
+                                if (readEntry?.readAt) {
+                                  statusTooltip = `Seen at ${format(new Date(readEntry.readAt), "HH:mm, dd/MM")}`;
+                                }
+                              }
+
                               return (
-                                <span 
-                                  className="ml-0.5 cursor-help" 
-                                  title={readAtStr ? `Seen at ${readAtStr}` : message.status === "seen" ? "Seen" : message.status === "delivered" ? "Delivered" : "Sent"}
-                                >
+                                <span className="ml-0.5 cursor-help" title={statusTooltip}>
                                   {message.status === "seen" ? (
                                     <CheckCheck className="w-3.5 h-3.5 text-blue-200" />
                                   ) : message.status === "delivered" ? (
@@ -3957,7 +5339,7 @@ Keep it concise, professional, and directly useful.`;
             </div>
 
             {/* Input — sticks to bottom, respects iOS safe area */}
-            <div className="px-2 md:px-4 pb-2 md:pb-4 pt-2 bg-[#F0F2F5] dark:bg-zinc-900 flex-shrink-0" style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
+            <div className="px-2 md:px-4 pb-2 md:pb-4 pt-2 bg-[#F0F2F5] dark:bg-zinc-900 midnight:bg-[#000000] midnight:border-t midnight:border-white/10 flex-shrink-0" style={{ paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))' }}>
               {/* Error toast */}
               {mediaError && (
                 <div className="mb-2 px-3 py-2 bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-300 text-xs rounded-xl flex items-center justify-between gap-2">
@@ -4178,13 +5560,54 @@ Keep it concise, professional, and directly useful.`;
                 </div>
               )}
 
-              {/* Attach menu and Input form / Block banner */}
+              {/* Attach menu and Input form / Block & Chat Request banners */}
               {selectedChat.otherUser?._id && blockedUsers.includes(selectedChat.otherUser._id) ? (
                 <div className="bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300 text-xs rounded-xl p-3 text-center">
                   You have blocked this contact. Unblock them to send messages.
                 </div>
+              ) : !selectedChat.isGroup && selectedChat.status === "declined" ? (
+                <div className="bg-red-50 dark:bg-red-950/20 border border-red-200 dark:border-red-900/50 text-red-700 dark:text-red-300 text-xs rounded-2xl p-4 text-center">
+                  This chat request was declined. You cannot send messages in this conversation.
+                </div>
+              ) : !selectedChat.isGroup && selectedChat.status === "pending" && selectedChat.requestedBy?.toString() !== session?.user?.id && selectedChat.isPendingSender !== true ? (
+                /* Recipient Chat Request Banner (v4.0 privacy) */
+                <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-2xl p-4 text-center space-y-3">
+                  <div>
+                    <p className="text-sm font-semibold text-amber-900 dark:text-amber-200">
+                      {selectedChat.chatName} wants to chat with you
+                    </p>
+                    <p className="text-xs text-amber-700/80 dark:text-amber-300/80 mt-0.5">
+                      @{selectedChat.otherUser?.username || "user"} sent you a chat request. Accept to reply and enable voice/video calls.
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleChatRequestAction(selectedChat._id, "decline")}
+                      disabled={requestActionLoading}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold text-gray-700 dark:text-zinc-300 bg-white dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 hover:bg-gray-50 dark:hover:bg-zinc-750 transition-colors cursor-pointer"
+                    >
+                      Decline
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleChatRequestAction(selectedChat._id, "accept")}
+                      disabled={requestActionLoading}
+                      className="px-5 py-2 rounded-xl text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 transition-colors shadow-xs cursor-pointer flex items-center gap-1.5"
+                    >
+                      {requestActionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      Accept Request
+                    </button>
+                  </div>
+                </div>
               ) : (
                 <div className="relative">
+                  {!selectedChat.isGroup && selectedChat.status === "pending" && (
+                    <div className="mb-2 px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900/50 text-[11px] text-blue-700 dark:text-blue-300 flex items-center justify-between">
+                      <span>⏳ Waiting for @{selectedChat.otherUser?.username || "user"} to accept your chat request...</span>
+                      <span className="font-semibold text-[10px] uppercase tracking-wider bg-blue-100 dark:bg-blue-900/50 px-1.5 py-0.5 rounded">Pending</span>
+                    </div>
+                  )}
                   {/* Hidden file input (supports multiple files, max 50MB per selection) */}
                   <input
                     ref={fileInputRef}
@@ -4519,7 +5942,7 @@ Keep it concise, professional, and directly useful.`;
                             />
                             <div>
                               <p className="text-xs font-semibold text-gray-900 dark:text-white">{user.name}</p>
-                              <p className="text-[10px] text-gray-500 dark:text-zinc-400 truncate max-w-[200px]">{user.email}</p>
+                              <p className="text-[10px] text-blue-600 dark:text-blue-400 font-medium truncate max-w-[200px]">@{user.username || "user"}</p>
                             </div>
                           </div>
                           <div className={`w-5 h-5 rounded-full border flex items-center justify-center transition-colors ${
@@ -4593,6 +6016,10 @@ Keep it concise, professional, and directly useful.`;
             .then((res) => (res.ok ? res.json() : null))
             .then((data) => {
               if (data?.settings?.theme) setTheme(data.settings.theme);
+              if (data?.settings && typeof data.settings.readReceipts === "boolean") {
+                setReadReceiptsEnabled(data.settings.readReceipts);
+                readReceiptsEnabledRef.current = data.settings.readReceipts;
+              }
             });
         }}
         session={session}
@@ -4616,6 +6043,25 @@ Keep it concise, professional, and directly useful.`;
           fetchChats();
         }}
         initialName={session?.user?.name || "Zline User"}
+      />
+
+      {/* ── Username Onboarding / Claim Modal (v4.0 Privacy) ── */}
+      <UsernameModal
+        isOpen={showUsernamePrompt}
+        onClose={() => setShowUsernamePrompt(false)}
+        canDismiss={false}
+        currentUsername={session?.user?.username}
+        onSuccess={async (newHandle) => {
+          if (session?.user) {
+            session.user.username = newHandle;
+          }
+          if (updateSession) {
+            try {
+              await updateSession({ username: newHandle });
+            } catch {}
+          }
+          setShowUsernamePrompt(false);
+        }}
       />
     </div>
   );

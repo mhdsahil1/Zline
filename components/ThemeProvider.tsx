@@ -2,12 +2,13 @@
 
 import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
 
-type Theme = "system" | "light" | "dark";
+export type Theme = "system" | "light" | "dark" | "midnight";
 type ResolvedTheme = "light" | "dark";
 
 interface ThemeContextType {
   theme: Theme;
   resolvedTheme: ResolvedTheme;
+  isCompleteDark: boolean;
   setTheme: (theme: Theme) => void;
   toggleTheme: () => void;
 }
@@ -25,15 +26,17 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const applyThemeToDOM = useCallback((t: Theme) => {
     const root = document.documentElement;
     const systemPrefersDark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    const isDark = t === "dark" || (t === "system" && systemPrefersDark);
+    const isMidnight = t === "midnight";
+    const isDark = isMidnight || t === "dark" || (t === "system" && systemPrefersDark);
 
     if (isDark) {
       root.classList.add("dark");
       root.classList.remove("light");
+      root.classList.toggle("midnight", isMidnight);
       root.style.colorScheme = "dark";
       setResolvedTheme("dark");
     } else {
-      root.classList.remove("dark");
+      root.classList.remove("dark", "midnight");
       root.classList.add("light");
       root.style.colorScheme = "light";
       setResolvedTheme("light");
@@ -46,7 +49,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     let saved: Theme = "system";
     try {
       const stored = localStorage.getItem(STORAGE_KEY) as Theme;
-      if (stored === "light" || stored === "dark" || stored === "system") {
+      if (stored === "light" || stored === "dark" || stored === "midnight" || stored === "system") {
         saved = stored;
       }
     } catch (e) {
@@ -86,7 +89,15 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, [resolvedTheme, setTheme]);
 
   return (
-    <ThemeContext.Provider value={{ theme, resolvedTheme, setTheme, toggleTheme }}>
+    <ThemeContext.Provider
+      value={{
+        theme,
+        resolvedTheme,
+        isCompleteDark: theme === "midnight",
+        setTheme,
+        toggleTheme,
+      }}
+    >
       {children}
     </ThemeContext.Provider>
   );

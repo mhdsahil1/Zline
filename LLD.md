@@ -2,7 +2,7 @@
 
 **System Name:** Zline Communication Platform  
 **Document Type:** Low-Level Technical Specification  
-**Version:** v3.0  
+**Version:** v4.0  
 **Author:** Muhammed Sahil  
 **Date:** November 2026  
 **Status:** Approved / Engineering Ready  
@@ -422,3 +422,71 @@ The test suite in [`scripts/test-crypto-v3.ts`](file:///c:/Users/HP/Projects/zli
 | **Test 15** | Backward compatibility | Seamlessly decrypts legacy v2.0 messages via fallback unwrap. |
 | **Test 16** | Concurrent throughput | 10 concurrent multi-device messages encrypt and decrypt with zero race conditions. |
 | **Test 17** | Zero-knowledge database verification | Stored database document contains zero plaintext and zero private key material. |
+
+---
+
+## 6. User & Chat Privacy Implementation (v4.0)
+
+### 6.1 Handle Validation & Normalization (`lib/username.ts`)
+
+```typescript
+export const USERNAME_REGEX = /^[a-z0-9_.]{3,30}$/;
+
+export function normalizeUsername(input: string): string {
+  if (!input) return "";
+  let cleaned = input.trim().toLowerCase();
+  if (cleaned.startsWith("@")) {
+    cleaned = cleaned.substring(1);
+  }
+  return cleaned;
+}
+
+export function isValidUsername(username: string): { valid: boolean; error?: string } {
+  const normalized = normalizeUsername(username);
+  if (!normalized) return { valid: false, error: "Username is required" };
+  if (normalized.length < 3) return { valid: false, error: "Username must be at least 3 characters" };
+  if (normalized.length > 30) return { valid: false, error: "Username must be at most 30 characters" };
+  if (!USERNAME_REGEX.test(normalized)) {
+    return { valid: false, error: "Username can only contain lowercase letters, numbers, underscores, and dots" };
+  }
+  return { valid: true };
+}
+```
+
+### 6.2 Chat Request Workflow & Decision API (`POST /api/chats/request`)
+
+```typescript
+// Payload Schema
+interface ChatRequestActionPayload {
+  chatId: string;
+  action: "accept" | "decline";
+}
+
+// State Transition
+// 1. Validates that current user is a participant of the 1-on-1 chat.
+// 2. Asserts that current user is the recipient (chat.requestedBy !== session.user.id).
+// 3. Updates chat.status to "accepted" | "declined".
+// 4. Socket.IO emits "chat_request_response" to notify both peers and sync active client tabs.
+```
+
+### 6.3 Message Route Gatekeeping (`POST /api/messages`)
+
+```typescript
+// Enforce Chat Request status & permissions for 1-to-1 chats
+if (!chat.isGroup) {
+  const currentChatStatus = chat.status || "accepted";
+  if (currentChatStatus === "declined") {
+    return NextResponse.json({ message: "This chat request was declined." }, { status: 403 });
+  }
+
+  if (currentChatStatus === "pending") {
+    const isRequester = chat.requestedBy?.toString() === session.user.id;
+    if (!isRequester) {
+      return NextResponse.json(
+        { message: "You must accept this chat request before replying." },
+        { status: 403 }
+      );
+    }
+  }
+}
+```

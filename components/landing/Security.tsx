@@ -37,17 +37,17 @@ export default function Security() {
   ];
 
   return (
-    <section id="security" className="py-20 md:py-32 bg-gray-50/50 dark:bg-[#151212] border-t border-b border-gray-200/80 dark:border-white/5">
+    <section id="security" className="py-20 md:py-32 bg-[#000000] border-t border-b border-white/10">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Heading */}
         <div className="text-center max-w-3xl mx-auto space-y-4 mb-16 md:mb-20">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-100/70 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-xs font-semibold tracking-wide uppercase">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-950/40 border border-emerald-500/20 text-emerald-300 text-xs font-semibold tracking-wide uppercase">
             Cryptographic Architecture
           </div>
-          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-gray-900 dark:text-white tracking-tight">
+          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight">
             Your conversations deserve privacy.
           </h2>
-          <p className="text-base sm:text-lg text-gray-600 dark:text-zinc-400 max-w-2xl mx-auto leading-relaxed">
+          <p className="text-base sm:text-lg text-neutral-400 max-w-2xl mx-auto leading-relaxed">
             Privacy shouldn&apos;t require blind faith. Zline employs open, standardized cryptographic primitives executed directly inside your browser.
           </p>
         </div>
@@ -59,15 +59,15 @@ export default function Security() {
             return (
               <div
                 key={pillar.title}
-                className="bg-white dark:bg-[#1a1717] rounded-2xl p-6 sm:p-8 border border-gray-200/80 dark:border-white/10 shadow-xs hover:border-emerald-500/50 transition-colors"
+                className="bg-[#070709] rounded-2xl p-6 sm:p-8 border border-white/10 shadow-xs hover:border-emerald-500/50 transition-colors"
               >
-                <div className="w-11 h-11 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 flex items-center justify-center border border-emerald-200/60 dark:border-emerald-900/40 mb-5">
+                <div className="w-11 h-11 rounded-xl bg-emerald-950/40 text-emerald-500 flex items-center justify-center border border-emerald-500/20 mb-5">
                   <Icon className="w-5 h-5" />
                 </div>
-                <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-2">
+                <h3 className="text-lg font-bold text-white mb-2">
                   {pillar.title}
                 </h3>
-                <p className="text-sm text-gray-600 dark:text-zinc-400 leading-relaxed">
+                <p className="text-sm text-neutral-400 leading-relaxed">
                   {pillar.description}
                 </p>
               </div>
@@ -76,12 +76,12 @@ export default function Security() {
         </div>
 
         {/* Responsible Transparency Disclaimer Card */}
-        <div className="mt-12 max-w-3xl mx-auto bg-white dark:bg-zinc-900 rounded-2xl p-5 sm:p-6 border border-gray-200/80 dark:border-zinc-800 text-center space-y-2">
-          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-gray-700 dark:text-zinc-300 uppercase tracking-wider">
+        <div className="mt-12 max-w-3xl mx-auto bg-[#070709] rounded-2xl p-5 sm:p-6 border border-white/10 text-center space-y-2">
+          <div className="inline-flex items-center gap-1.5 text-xs font-bold text-neutral-300 uppercase tracking-wider">
             <FileCheck2 className="w-4 h-4 text-emerald-500" />
             <span>Our Transparency Commitment</span>
           </div>
-          <p className="text-xs text-gray-500 dark:text-zinc-400 leading-relaxed max-w-2xl mx-auto">
+          <p className="text-xs text-neutral-400 leading-relaxed max-w-2xl mx-auto">
             We avoid exaggerated marketing claims of absolute invulnerability. Zline implements standard cryptographic algorithms (RSA-OAEP, AES-GCM, DTLS/SRTP) to safeguard your data against unauthorized interception while keeping our architecture transparent and verifiable.
           </p>
         </div>

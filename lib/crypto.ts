@@ -39,7 +39,7 @@ export class DecryptionError extends Error {
 
 // ─── Environment-agnostic Web Crypto and Base64 Helpers ─────────────────────
 
-function getSubtleCrypto(): SubtleCrypto {
+export function getSubtleCrypto(): SubtleCrypto {
   if (typeof window !== "undefined" && window.crypto && window.crypto.subtle) {
     return window.crypto.subtle;
   }
@@ -58,7 +58,7 @@ function getSubtleCrypto(): SubtleCrypto {
   throw new Error("Web Crypto API (subtle) is not supported in this runtime environment.");
 }
 
-function getRandomValues(array: Uint8Array): Uint8Array {
+export function getRandomValues(array: Uint8Array): Uint8Array {
   if (typeof window !== "undefined" && window.crypto && window.crypto.getRandomValues) {
     return window.crypto.getRandomValues(array);
   }

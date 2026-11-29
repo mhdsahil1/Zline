@@ -7,11 +7,32 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { checkSlidingWindowRateLimit } from "@/lib/rateLimit";
 import { isValidDeviceId, isValidObjectId } from "@/lib/security";
+import {
+  decodeMessageCursor,
+  encodeMessageCursor,
+  extractEntityId,
+  shouldAdvanceStatus,
+} from "@/lib/messageSync";
+import {
+  getChatMediaUsageBytes,
+  isValidMediaId,
+  MAX_CHAT_MEDIA_BYTES,
+} from "@/lib/mediaAccess";
+import { MediaObject } from "@/lib/models/MediaObject";
 import mongoose from "mongoose";
 
-const MAX_CHAT_MEDIA_BYTES = 100 * 1024 * 1024; // 100MB per chat
+const DEFAULT_PAGE_LIMIT = 50;
+const MAX_PAGE_LIMIT = 100;
+const CLIENT_MSG_ID_REGEX = /^[a-zA-Z0-9_-]{8,128}$/;
 const ALLOWED_MESSAGE_TYPES = ["text", "image", "file", "voice", "poll"] as const;
 type AllowedMessageType = (typeof ALLOWED_MESSAGE_TYPES)[number];
+
+const REPLY_POPULATE = {
+  path: "replyTo",
+  select:
+    "content sender type fileName isEncrypted encAesKey encAesKeyForSender iv keyEnvelopes senderDeviceId mediaId mediaEncrypted mediaEncryptedMetadata mediaMetadataIv mediaKeyEnvelopes mediaSize",
+  populate: { path: "sender", select: "name" },
+};
 
 function isAllowedMessageType(value: unknown): value is AllowedMessageType {
   return typeof value === "string" && (ALLOWED_MESSAGE_TYPES as readonly string[]).includes(value);
@@ -27,6 +48,10 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const receiverId = searchParams.get("receiverId");
     const chatId = searchParams.get("chatId");
+    const cursorParam = searchParams.get("cursor");
+    const sinceParam = searchParams.get("since");
+    const limitParam = searchParams.get("limit");
+    const markSeenParam = searchParams.get("markSeen");
 
     if (!receiverId && !chatId) {
       return NextResponse.json(
@@ -39,7 +64,37 @@ export async function GET(req: Request) {
       return NextResponse.json({ message: "Invalid identifier" }, { status: 400 });
     }
 
+    let decodedCursor: { createdAt: Date; id: string } | null = null;
+    if (cursorParam) {
+      decodedCursor = decodeMessageCursor(cursorParam);
+      if (!decodedCursor) {
+        return NextResponse.json({ message: "Invalid pagination cursor" }, { status: 400 });
+      }
+    }
+
+    let sinceDate: Date | null = null;
+    if (sinceParam) {
+      sinceDate = /^\d+$/.test(sinceParam)
+        ? new Date(Number(sinceParam))
+        : new Date(sinceParam);
+      if (isNaN(sinceDate.getTime())) {
+        return NextResponse.json({ message: "Invalid since timestamp" }, { status: 400 });
+      }
+    }
+
+    const parsedLimit = limitParam ? parseInt(limitParam, 10) : DEFAULT_PAGE_LIMIT;
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(parsedLimit, MAX_PAGE_LIMIT))
+      : DEFAULT_PAGE_LIMIT;
+
     await connectDB();
+
+    const currentUser = await User.findById(session.user.id)
+      .select("settings.readReceipts deleted")
+      .lean();
+    if (!currentUser || currentUser.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
 
     let chat;
     if (chatId) {
@@ -51,55 +106,171 @@ export async function GET(req: Request) {
       });
     }
 
+    const now = new Date();
     if (!chat) {
-      return NextResponse.json([], { status: 200 });
+      return NextResponse.json(
+        {
+          messages: [],
+          nextCursor: null,
+          hasMore: false,
+          serverTime: now.toISOString(),
+        },
+        { status: 200 }
+      );
     }
 
-    const now = new Date();
-    const messages = await Message.find({
+    const userObjectId = new mongoose.Types.ObjectId(session.user.id);
+    const baseFilter: Record<string, any> = {
       chat: chat._id,
+      deletedFor: { $ne: userObjectId },
       $or: [
         { expiresAt: { $exists: false } },
+        { expiresAt: null },
         { expiresAt: { $gt: now } },
       ],
-    })
-      .populate("sender", "name username image")
-      .populate({
-        path: "replyTo",
-        select: "content sender type fileName",
-        populate: { path: "sender", select: "name" },
+    };
+
+    let messages: any[] = [];
+    let hasMore = false;
+    let nextCursor: string | null = null;
+
+    if (sinceDate) {
+      // Delta synchronization mode: returns new & updated messages since last sync
+      messages = await Message.find({
+        ...baseFilter,
+        updatedAt: { $gt: sinceDate },
       })
-      .sort({
-        createdAt: 1,
-      });
+        .populate("sender", "name username image")
+        .populate(REPLY_POPULATE)
+        .sort({ createdAt: 1, _id: 1 })
+        .limit(500);
+    } else {
+      const paginatedFilter: Record<string, any> = { ...baseFilter };
+      if (decodedCursor) {
+        paginatedFilter.$and = [
+          {
+            $or: [
+              { createdAt: { $lt: decodedCursor.createdAt } },
+              {
+                createdAt: decodedCursor.createdAt,
+                _id: { $lt: new mongoose.Types.ObjectId(decodedCursor.id) },
+              },
+            ],
+          },
+        ];
+      }
 
-    // Mark messages as seen if they were not sent by the current user and current user is not in readBy yet
-    const unseenMessages = messages.filter(
-      (m) => m.sender.toString() !== session.user!.id && 
-             (!m.readBy || !m.readBy.some((r: any) => r.userId.toString() === session.user!.id))
-    );
+      // Fetch latest `limit` (or `limit` strictly older than cursor) in reverse, then restore ascending order
+      const descDocs = await Message.find(paginatedFilter)
+        .populate("sender", "name username image")
+        .populate(REPLY_POPULATE)
+        .sort({ createdAt: -1, _id: -1 })
+        .limit(limit + 1);
 
-    if (unseenMessages.length > 0) {
-      const userObjectId = new mongoose.Types.ObjectId(session.user.id);
-      await Message.updateMany(
-        { _id: { $in: unseenMessages.map((m) => m._id) } },
-        {
-          $set: { status: "seen" },
-          $addToSet: { readBy: { userId: userObjectId, readAt: new Date() } },
-        }
-      );
-      
-      // Update the local array to reflect the new status
-      unseenMessages.forEach((m) => {
-        m.status = "seen";
-        if (!m.readBy) m.readBy = [];
-        if (!m.readBy.some((r: any) => r.userId.toString() === session.user!.id)) {
-          m.readBy.push({ userId: userObjectId, readAt: new Date() } as any);
-        }
-      });
+      hasMore = descDocs.length > limit;
+      const sliced = hasMore ? descDocs.slice(0, limit) : descDocs;
+      messages = sliced.reverse();
+      nextCursor =
+        hasMore && messages.length > 0 ? encodeMessageCursor(messages[0]) : null;
     }
 
-    return NextResponse.json(messages, { status: 200 });
+    // Read receipts and private unread cutoff only on foreground chat views (never on older pagination or silent fetch)
+    const shouldProcessSeen = !decodedCursor && markSeenParam !== "false";
+    const readReceiptsEnabled = currentUser.settings?.readReceipts !== false;
+
+    if (shouldProcessSeen) {
+      // Update private per-user read timestamp for accurate unread counts even when readReceipts is disabled
+      await Chat.updateOne(
+        { _id: chat._id },
+        { $set: { [`lastReadAt.${session.user.id}`]: now } }
+      );
+
+      if (readReceiptsEnabled) {
+        // Safely extract sender ID from populated sender document; never mark sender's own messages as seen
+        const unseenIncoming = messages.filter(
+          (m) =>
+            !m.deletedForEveryone &&
+            extractEntityId(m.sender) !== session.user!.id &&
+            !m.readBy?.some((r: any) => extractEntityId(r.userId) === session.user!.id)
+        );
+
+        if (unseenIncoming.length > 0) {
+          const unseenIds = unseenIncoming.map((m) => m._id);
+
+          // Record this user's per-user read receipt once
+          await Message.updateMany(
+            {
+              _id: { $in: unseenIds },
+              "readBy.userId": { $ne: userObjectId },
+            },
+            {
+              $addToSet: { readBy: { userId: userObjectId, readAt: now } },
+            }
+          );
+
+          // Update in-memory list cleanly and check if all active recipients have read (for group/1:1 status elevation)
+          const activeParticipantDocs = await User.find({
+            _id: { $in: chat.users },
+            deleted: { $ne: true },
+          })
+            .select("_id")
+            .lean();
+          const activeParticipantIds = activeParticipantDocs.map((u: any) =>
+            u._id.toString()
+          );
+
+          const fullySeenIds: any[] = [];
+          unseenIncoming.forEach((m) => {
+            if (!m.readBy) m.readBy = [];
+            if (!m.readBy.some((r: any) => extractEntityId(r.userId) === session.user!.id)) {
+              m.readBy.push({ userId: userObjectId, readAt: now } as any);
+            }
+
+            const msgSenderId = extractEntityId(m.sender);
+            const expectedReaderIds = activeParticipantIds.filter((id) => id !== msgSenderId);
+            const readerSet = new Set(
+              m.readBy.map((r: any) => extractEntityId(r.userId)).filter(Boolean)
+            );
+            const allRecipientsRead =
+              expectedReaderIds.length > 0 &&
+              expectedReaderIds.every((id) => readerSet.has(id));
+
+            if (allRecipientsRead && shouldAdvanceStatus(m.status, "seen")) {
+              m.status = "seen";
+              fullySeenIds.push(m._id);
+            }
+          });
+
+          if (fullySeenIds.length > 0) {
+            await Message.updateMany(
+              {
+                _id: { $in: fullySeenIds },
+                status: { $in: ["sent", "delivered"] },
+              },
+              { $set: { status: "seen", updatedAt: now } }
+            );
+          }
+        }
+      }
+    }
+
+    return NextResponse.json(
+      {
+        messages,
+        nextCursor,
+        hasMore,
+        serverTime: now.toISOString(),
+        chatMeta: {
+          _id: chat._id.toString(),
+          isGroup: Boolean(chat.isGroup),
+          pinnedMessages: chat.pinnedMessages || [],
+          disappearingTimer: chat.disappearingTimer,
+          status: chat.status || "accepted",
+          updatedAt: chat.updatedAt,
+        },
+      },
+      { status: 200 }
+    );
   } catch (error) {
     console.error("Failed to fetch messages", error);
     return NextResponse.json(
@@ -134,6 +305,8 @@ export async function POST(req: Request) {
       fileUrl,
       fileName,
       fileSize,
+      mediaId,
+      mediaEncrypted,
       isEncrypted,
       encAesKey,
       encAesKeyForSender,
@@ -141,9 +314,14 @@ export async function POST(req: Request) {
       keyEnvelopes,
       senderDeviceId,
       cryptographicVersion,
+      clientMessageId,
       replyTo,
       voiceDuration,
     } = body;
+
+    if (clientMessageId !== undefined && (typeof clientMessageId !== "string" || !CLIENT_MSG_ID_REGEX.test(clientMessageId))) {
+      return NextResponse.json({ message: "Invalid clientMessageId" }, { status: 400 });
+    }
 
     if (!receiverId && !chatId) {
       return NextResponse.json(
@@ -173,7 +351,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ message: "Invalid senderDeviceId" }, { status: 400 });
     }
 
-    if (isEncrypted && (typeof iv !== "string" || iv.length < 8 || iv.length > 128)) {
+    if (isEncrypted && content && (typeof iv !== "string" || iv.length < 8 || iv.length > 128)) {
       return NextResponse.json({ message: "Invalid encryption metadata" }, { status: 400 });
     }
 
@@ -185,12 +363,26 @@ export async function POST(req: Request) {
       );
     }
 
-    // For media messages, fileUrl is required
-    if (validatedType !== "text" && (!fileUrl || typeof fileUrl !== "string")) {
-      return NextResponse.json(
-        { message: "Missing file data" },
-        { status: 400 }
-      );
+    const isMediaType =
+      validatedType === "image" || validatedType === "file" || validatedType === "voice";
+
+    // Reject plaintext Base64 data URLs and require encrypted Phase 3 mediaId
+    if (isMediaType) {
+      if (typeof fileUrl === "string" && fileUrl.trim().toLowerCase().startsWith("data:")) {
+        return NextResponse.json(
+          {
+            message:
+              "Base64 media payloads are no longer accepted. Encrypt and upload media via /api/media/upload/init.",
+          },
+          { status: 400 }
+        );
+      }
+      if (!isValidMediaId(mediaId) || mediaEncrypted === false) {
+        return NextResponse.json(
+          { message: "Encrypted mediaId is required for media messages" },
+          { status: 400 }
+        );
+      }
     }
 
     await connectDB();
@@ -263,72 +455,155 @@ export async function POST(req: Request) {
           User.findById(otherUserId).select("blockedUsers")
         ]);
 
-        if (sender?.blockedUsers.some(id => id.toString() === otherUserId.toString())) {
+        if (sender?.blockedUsers?.some(id => id.toString() === otherUserId.toString())) {
           return NextResponse.json({ message: "You have blocked this user." }, { status: 403 });
         }
-        if (receiver?.blockedUsers.some(id => id.toString() === session.user.id)) {
+        if (receiver?.blockedUsers?.some(id => id.toString() === session.user.id)) {
           return NextResponse.json({ message: "You have been blocked by this user." }, { status: 403 });
         }
       }
     }
 
-    // Enforce 100MB per-chat media cap
-    if (validatedType !== "text" && fileSize) {
-      const mediaMessages = await Message.find({
+    // Idempotency: if this clientMessageId was already persisted by this sender in this chat, return existing message
+    if (clientMessageId) {
+      const existingMessage = await Message.findOne({
         chat: chat._id,
-        type: { $in: ["image", "file", "voice"] },
-        fileSize: { $exists: true },
-      }).select("fileSize");
+        sender: session.user.id,
+        clientMessageId,
+      })
+        .populate("sender", "name username image")
+        .populate(REPLY_POPULATE);
 
-      const totalUsed = mediaMessages.reduce((sum, m) => sum + (m.fileSize || 0), 0);
+      if (existingMessage) {
+        return NextResponse.json(existingMessage, { status: 200 });
+      }
+    }
 
-      if (totalUsed + fileSize > MAX_CHAT_MEDIA_BYTES) {
-        const usedMB = (totalUsed / (1024 * 1024)).toFixed(1);
+    // Disappearing Messages Retention Policy:
+    const chatTimerSeconds = chat.disappearingTimer || 7 * 24 * 60 * 60;
+    const clampedRetention = Math.max(3600, Math.min(chatTimerSeconds, 7 * 24 * 60 * 60));
+    const mediaRetention = Math.min(clampedRetention, 24 * 60 * 60);
+    const effectiveRetentionSeconds = isMediaType ? mediaRetention : clampedRetention;
+    const expiresAt = new Date(Date.now() + effectiveRetentionSeconds * 1000);
+
+    let verifiedMediaObj: any = null;
+    if (isMediaType) {
+      verifiedMediaObj = await MediaObject.findOne({ mediaId });
+      if (!verifiedMediaObj) {
+        return NextResponse.json({ message: "Media upload not found" }, { status: 404 });
+      }
+      if (extractEntityId(verifiedMediaObj.uploaderId) !== session.user.id) {
+        return NextResponse.json({ message: "Media ownership mismatch" }, { status: 403 });
+      }
+      if (extractEntityId(verifiedMediaObj.chatId) !== chat._id.toString()) {
+        return NextResponse.json({ message: "Media does not belong to this chat" }, { status: 403 });
+      }
+      if (verifiedMediaObj.status !== "completed") {
         return NextResponse.json(
-          { message: `Chat media storage is full (${usedMB}MB / 100MB used). Media messages expire after 1 day to free space.` },
+          {
+            message:
+              verifiedMediaObj.status === "attached"
+                ? "Media object is already attached to another message"
+                : "Media upload is not completed",
+          },
+          { status: verifiedMediaObj.status === "attached" ? 409 : 400 }
+        );
+      }
+      if (verifiedMediaObj.mediaType !== validatedType) {
+        return NextResponse.json({ message: "Media type mismatch" }, { status: 400 });
+      }
+      if (new Date(verifiedMediaObj.expiresAt) <= new Date()) {
+        return NextResponse.json({ message: "Media upload has expired" }, { status: 410 });
+      }
+
+      // Enforce 100MB per-chat active media cap (MediaObject is already accounted for if pending)
+      const usedBytes = await getChatMediaUsageBytes(chat._id);
+      if (usedBytes > MAX_CHAT_MEDIA_BYTES) {
+        const usedMB = (usedBytes / (1024 * 1024)).toFixed(1);
+        return NextResponse.json(
+          {
+            message: `Chat media storage is full (${usedMB}MB / 100MB used). Media messages expire after 1 day to free space.`,
+          },
           { status: 413 }
         );
       }
     }
 
-    // Disappearing Messages Retention Policy:
-    // Maximum retention: 7 days (604800s). Default: 7 days.
-    // User configurable per chat: 1 hour, 6 hours, 12 hours, 1 day, 3 days, 7 days.
-    const chatTimerSeconds = chat.disappearingTimer || (7 * 24 * 60 * 60);
-    const clampedRetention = Math.max(3600, Math.min(chatTimerSeconds, 7 * 24 * 60 * 60));
+    let newMessage;
+    try {
+      newMessage = await Message.create({
+        chat: chat._id,
+        sender: session.user.id,
+        content: content || "",
+        type: validatedType,
+        fileUrl: isMediaType ? undefined : fileUrl,
+        fileName: isMediaType ? undefined : fileName,
+        fileSize: verifiedMediaObj ? verifiedMediaObj.originalSize : fileSize,
+        mediaId: verifiedMediaObj ? verifiedMediaObj.mediaId : undefined,
+        mediaObjectKey: verifiedMediaObj ? verifiedMediaObj.objectKey : undefined,
+        mediaThumbnailObjectKey:
+          verifiedMediaObj && verifiedMediaObj.thumbnailUploaded
+            ? verifiedMediaObj.thumbnailObjectKey
+            : undefined,
+        mediaEncrypted: Boolean(verifiedMediaObj),
+        mediaSize: verifiedMediaObj ? verifiedMediaObj.originalSize : undefined,
+        mediaIv: verifiedMediaObj ? verifiedMediaObj.mediaIv : undefined,
+        mediaThumbnailIv:
+          verifiedMediaObj && verifiedMediaObj.thumbnailUploaded
+            ? verifiedMediaObj.thumbnailIv
+            : undefined,
+        mediaChunkSize: verifiedMediaObj ? verifiedMediaObj.chunkSize : undefined,
+        mediaChunkCount: verifiedMediaObj ? verifiedMediaObj.totalParts : undefined,
+        mediaEncryptedMetadata: verifiedMediaObj
+          ? verifiedMediaObj.encryptedMetadata
+          : undefined,
+        mediaMetadataIv: verifiedMediaObj ? verifiedMediaObj.metadataIv : undefined,
+        mediaKeyEnvelopes: verifiedMediaObj
+          ? verifiedMediaObj.keyEnvelopes
+          : undefined,
+        mediaCryptoVersion: verifiedMediaObj
+          ? verifiedMediaObj.cryptoVersion
+          : undefined,
+        voiceDuration,
+        expiresAt: verifiedMediaObj ? verifiedMediaObj.expiresAt : expiresAt,
+        replyTo: replyTo || undefined,
+        isEncrypted: Boolean(isEncrypted || verifiedMediaObj),
+        encAesKey,
+        encAesKeyForSender,
+        iv,
+        keyEnvelopes:
+          keyEnvelopes && Array.isArray(keyEnvelopes) ? keyEnvelopes : undefined,
+        senderDeviceId: senderDeviceId || verifiedMediaObj?.senderDeviceId,
+        cryptographicVersion:
+          cryptographicVersion || (keyEnvelopes || verifiedMediaObj ? "3.0" : undefined),
+        clientMessageId: clientMessageId || undefined,
+      });
 
-    // Media messages expire at min(24h, clampedRetention) to protect storage
-    const mediaRetention = Math.min(clampedRetention, 24 * 60 * 60);
-    const effectiveRetentionSeconds = validatedType !== "text" ? mediaRetention : clampedRetention;
-    const expiresAt = new Date(Date.now() + effectiveRetentionSeconds * 1000);
-
-    const newMessage = await Message.create({
-      chat: chat._id,
-      sender: session.user.id,
-      content: content || "",
-      type: validatedType,
-      fileUrl,
-      fileName,
-      fileSize,
-      voiceDuration,
-      expiresAt,
-      replyTo: replyTo || undefined,
-      isEncrypted: !!isEncrypted,
-      encAesKey,
-      encAesKeyForSender,
-      iv,
-      keyEnvelopes: keyEnvelopes && Array.isArray(keyEnvelopes) ? keyEnvelopes : undefined,
-      senderDeviceId,
-      cryptographicVersion: cryptographicVersion || (keyEnvelopes ? "3.0" : undefined),
-    });
+      if (verifiedMediaObj) {
+        verifiedMediaObj.status = "attached";
+        verifiedMediaObj.messageId = newMessage._id;
+        await verifiedMediaObj.save();
+      }
+    } catch (createErr: any) {
+      // Handle concurrent duplicate retries hitting the unique compound index
+      if (createErr?.code === 11000 && clientMessageId) {
+        const dupMessage = await Message.findOne({
+          chat: chat._id,
+          sender: session.user.id,
+          clientMessageId,
+        })
+          .populate("sender", "name username image")
+          .populate(REPLY_POPULATE);
+        if (dupMessage) {
+          return NextResponse.json(dupMessage, { status: 200 });
+        }
+      }
+      throw createErr;
+    }
 
     const populatedMessage = await Message.findById(newMessage._id)
       .populate("sender", "name username image")
-      .populate({
-        path: "replyTo",
-        select: "content sender type fileName",
-        populate: { path: "sender", select: "name" },
-      });
+      .populate(REPLY_POPULATE);
 
     chat.latestMessage = newMessage._id;
     await chat.save();
@@ -397,28 +672,98 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ message: "Access denied" }, { status: 403 });
     }
 
-    if (message.sender.toString() === session.user.id) {
+    if (extractEntityId(message.sender) === session.user.id) {
       return NextResponse.json({ message: "Cannot update status of own message" }, { status: 403 });
     }
 
-    const update: any = { status };
+    const now = new Date();
+    const userObjectId = new mongoose.Types.ObjectId(session.user.id);
 
-    // When marking as "seen", also add the user to readBy
-    if (status === "seen") {
-      await Message.findByIdAndUpdate(messageId, {
-        ...update,
-        $addToSet: {
-          readBy: {
-            userId: new mongoose.Types.ObjectId(session.user.id),
-            readAt: new Date(),
-          },
-        },
-      });
-    } else {
-      await Message.findByIdAndUpdate(messageId, update);
+    // Prevent status regression: only advance sent -> delivered -> seen monotonically
+    if (status === "sent") {
+      return NextResponse.json({ success: true, status: message.status }, { status: 200 });
     }
 
-    return NextResponse.json({ success: true }, { status: 200 });
+    if (status === "delivered") {
+      if (shouldAdvanceStatus(message.status, "delivered")) {
+        await Message.updateOne(
+          { _id: messageId, status: "sent" },
+          { $set: { status: "delivered", updatedAt: now } }
+        );
+      }
+      return NextResponse.json(
+        { success: true, status: message.status === "seen" ? "seen" : "delivered" },
+        { status: 200 }
+      );
+    }
+
+    // status === "seen": check user.settings.readReceipts before writing readBy or updating seen state
+    const reader = await User.findById(session.user.id)
+      .select("settings.readReceipts deleted")
+      .lean();
+    if (!reader || reader.deleted) {
+      return NextResponse.json({ message: "Account unavailable" }, { status: 403 });
+    }
+
+    // Always update private lastReadAt so unread counts clear locally even if readReceipts is false
+    await Chat.updateOne(
+      { _id: chat._id },
+      { $set: { [`lastReadAt.${session.user.id}`]: now } }
+    );
+
+    if (reader.settings?.readReceipts === false) {
+      return NextResponse.json(
+        { success: true, suppressed: true, status: message.status },
+        { status: 200 }
+      );
+    }
+
+    // Record per-user read receipt once
+    await Message.updateOne(
+      { _id: messageId, "readBy.userId": { $ne: userObjectId } },
+      {
+        $addToSet: {
+          readBy: {
+            userId: userObjectId,
+            readAt: now,
+          },
+        },
+        $set: { updatedAt: now },
+      }
+    );
+
+    // Determine whether all active recipients have now read the message before setting global status = "seen"
+    const updatedMsg = await Message.findById(messageId).select("status readBy sender").lean();
+    const activeParticipantDocs = await User.find({
+      _id: { $in: chat.users },
+      deleted: { $ne: true },
+    })
+      .select("_id")
+      .lean();
+    const msgSenderId = extractEntityId(message.sender);
+    const expectedReaders = activeParticipantDocs
+      .map((u: any) => u._id.toString())
+      .filter((id) => id !== msgSenderId);
+    const currentReaders = new Set(
+      (updatedMsg?.readBy || []).map((r: any) => extractEntityId(r.userId)).filter(Boolean)
+    );
+    const allRecipientsRead =
+      expectedReaders.length > 0 && expectedReaders.every((id) => currentReaders.has(id));
+
+    if (allRecipientsRead && shouldAdvanceStatus(updatedMsg?.status, "seen")) {
+      await Message.updateOne(
+        { _id: messageId, status: { $in: ["sent", "delivered"] } },
+        { $set: { status: "seen", updatedAt: now } }
+      );
+    }
+
+    return NextResponse.json(
+      {
+        success: true,
+        status: allRecipientsRead ? "seen" : updatedMsg?.status || message.status,
+      },
+      { status: 200 }
+    );
   } catch (error) {
     console.error("Failed to update message status", error);
     return NextResponse.json(

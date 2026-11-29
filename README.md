@@ -11,8 +11,10 @@
 <br>
 
 [![Live Demo](https://img.shields.io/badge/🚀_Live_Demo-Visit-2563EB?style=for-the-badge)](https://zline.vercel.app)
-[![Version](https://img.shields.io/badge/Version-v3.0_Stable-blue?style=for-the-badge)]()
-[![Security](https://img.shields.io/badge/E2EE-v3.0_Multi--Device-green?style=for-the-badge)]()
+[![Version](https://img.shields.io/badge/Version-v4.0_Stable-blue?style=for-the-badge)]()
+[![Privacy](https://img.shields.io/badge/Privacy-User_%26_Chat_Privacy_v4.0-purple?style=for-the-badge)]()
+[![Security](https://img.shields.io/badge/E2EE-v3.0_Multi--Device_%2B_Media-green?style=for-the-badge)]()
+[![Tests](https://img.shields.io/badge/Tests-109_Passing-10B981?style=for-the-badge)]()
 [![License](https://img.shields.io/badge/License-MIT-yellow?style=for-the-badge)](./LICENSE)
 
 <br>
@@ -26,6 +28,64 @@
 ![MongoDB](https://img.shields.io/badge/MongoDB_Atlas-47A248?style=for-the-badge&logo=mongodb&logoColor=white)
 
 </div>
+
+---
+
+## 🔒 What's New in v4.0: User Privacy & Chat Privacy Architecture
+
+Zline v4.0 introduces an uncompromising **User & Chat Privacy Architecture** designed to eliminate contact harvesting, unsolicited spam, and identity exposure:
+
+### 👤 1. Unique `@username` Handles
+- **Mandatory Unique Handles**: Every user registers with a unique handle (e.g. `@alex_99`) adhering to `/^[a-z0-9_.]{3,30}$/` with reserved system handles (`admin`, `support`, `root`, `zline`, etc.) protected in `lib/username.ts`.
+- **Case-Insensitive Uniqueness**: Database-level sparse unique indexing with case-insensitive MongoDB collation (`strength: 2`) and regex conflict checks guarantee no two users can claim the same handle across any casing.
+- **Persistent Session Synchronization**: Claimed handles are permanently persisted in MongoDB and automatically synchronized with NextAuth JWT tokens (`lib/auth.ts` & `/api/users/settings`) so existing or OAuth users are never re-prompted after claiming a handle, while allowing updates anytime via **Settings → Handle**.
+- **Dedicated Availability API**: Real-time availability checks via `GET /api/users/username/check?username=...` with instant UI debouncing.
+
+### 🕵️ 2. Username-Only Private Discovery (Zero Contact Harvesting)
+- **Email & Name Search Fully Removed**: Unlike conventional chat platforms that expose directories of users by email or full name, Zline will **NEVER** return a global user directory.
+- **Handle-Only Lookup**: Users can only find someone if they know their exact or prefix `@username`.
+- **Strict Data Redaction**: Search projections strictly emit `_id, name, username, image, isOnline, lastSeen`. User email addresses and sensitive credentials are completely omitted from public discovery responses.
+
+### 📩 3. Chat Request & Acceptance Workflow ("Message Requests")
+- **Pending Request State**: When User A initiates a 1-on-1 chat with User B, the conversation is marked as `status: "pending"` with `requestedBy: User A`.
+- **Recipient Control**: User B receives a distinct **"Request"** badge in their sidebar and a prominent banner in the chat view:
+  > *"User A wants to chat with you. Accept to reply and enable voice/video calls."*
+- **Two-Way Consent**: User B must explicitly click **[Accept]** before User B can send messages or before WebRTC calls can be initiated.
+- **Decline Protection**: If User B declines, the conversation is marked `status: "declined"` and messaging is locked.
+- **Real-Time Signaling**: Instant Socket.IO event `chat_request_response` synchronizes acceptance and rejection across all active tabs and devices in real time.
+
+### 📞 4. Calling Restrictions for Pending Requests
+- WebRTC audio and video calls are disabled while a chat request is in `"pending"` or `"declined"` status, preventing unsolicited ringing or call spam.
+
+### 🎨 5. Midnight Black Landing Page, Typewriter Hero & Streamlined Chat Header
+- **Midnight Black Landing & Complete Dark App Theme**: Redesigned the public landing page (`app/page.tsx` & `components/landing/*`) with a unified `#000000` midnight black aesthetic, and added **Complete Dark** (`midnight`) as a selectable app theme (`Light`, `Dark`, `Complete Dark`, `System`) across Settings, Profile dropdown, chat views, and modals.
+- **Typewriter Hero Heading**: Animated `TypewriterTitle` hero heading (`components/kokonutui/type-writer.tsx`) powered by `motion/react`, cycling Zline's privacy and speed pillars with reduced-motion support.
+- **Consolidated Chat Options Dropdown**: Replaced the crowded row of chat header icons with quick Voice/Video call shortcuts and a clean **`⋮` (`MoreVertical`)** dropdown menu containing Search, Pinned Messages, Catch Me Up, Export Chat, Disappearing Messages Timer, Display & Sizing controls, and Block/Unblock contact actions.
+- **In-App Version & About**: Added **Settings → About** (`components/SettingsPanel.tsx`) surfacing the running release (`Zline v4.0.0`), cryptographic engine (`E2EE v3.0`), and release highlights.
+
+---
+
+## ⚙️ Backend V2 Upgrades (Security, Reliability & Encrypted Media)
+
+Zline's backend and real-time messaging pipeline have been upgraded across three production-hardening phases:
+
+### 🔐 Phase 1: Backend & Socket.IO Security Hardening
+- **Authenticated Socket.IO Handshakes & Events**: Standalone Socket.IO server (`socket-server/src/handlers.ts`) verifies short-lived HMAC-SHA256 auth tokens (`GET /api/auth/socket-token`), binds actions strictly to the authenticated `userId`, and ignores spoofed `senderId`, `userId`, or `callerId` fields.
+- **Database-Verified Room & Key Access**: Group joins, message delivery, WebRTC call signaling, pairing room access, and `/api/devices/keys` strictly validate MongoDB `Chat` membership, `blockedUsers`, `verified`/`!isRevoked` device status, and valid RSA public JWKs (rejecting private key parameters).
+- **QR Pairing & Push Privacy**: Dynamic challenge verification (`timingSafeEqualStrings`), single-use `transferToken` handoff, removed legacy unauthenticated `pages/api/socket/io.ts`, removed hardcoded secret fallbacks (`requireNextAuthSecret`), and privacy-preserving Web Push (`lib/push.ts`) that never forwards ciphertext or filenames to push providers.
+- **Sliding-Window Rate Limiting**: Centralized IP & per-user sliding-window throttling (`lib/rateLimit.ts`) across messaging, pairing, auth, search, and media endpoints.
+
+### 🔄 Phase 2: Messaging Reliability, Receipts & Offline Synchronization
+- **Accurate Per-User & Group Read Receipts**: Prevents populated sender ObjectId mismatches, never marks a sender's own messages seen, respects `settings.readReceipts`, clears unread counts via private `Chat.lastReadAt`, and enforces strict monotonic status progression (`sent → delivered → seen`).
+- **Cursor Pagination & Delta Recovery**: `GET /api/messages` loads the latest 50 messages with deterministic `(createdAt, _id)` cursor pagination for scrolling upward, excludes `deletedFor` messages, supports delta sync (`?since=`), and recovers missed messages, edits, reactions, and deletions across Socket.IO reconnects, `online` transitions, and tab `visibilitychange`.
+- **IndexedDB Offline Outbox**: Queues failed or offline outbound messages in browser **IndexedDB** (`lib/offlineQueue.ts`) with exponential backoff + jitter and `clientMessageId` idempotency (`Message` partial unique index), preserving original E2EE `keyEnvelopes` across retries without duplicate persistence.
+- **Multi-Device Key Refresh**: Automatically refreshes target device envelopes on `device_list_updated` and includes `keyEnvelopes` on `latestMessage` and `replyTo` projections.
+
+### 📦 Phase 3: Zero-Knowledge Media Infrastructure, E2EE & Object Storage
+- **Client-Side E2EE Media & Thumbnails (`lib/mediaCrypto.ts`)**: All images, voice notes, videos, and documents are encrypted in the browser **before upload** using a fresh 256-bit `AES-GCM` key wrapped into multi-device `RSA-OAEP-256` `keyEnvelopes`, alongside AES-GCM encrypted file metadata (`fileName`, `mimeType`, `originalSize`) and client-generated encrypted JPEG thumbnails.
+- **Chunked & Resumable Multipart Uploads (`lib/mediaClient.ts`)**: Files `> 5 MiB` are split into `5 MiB` chunks encrypted with derived per-chunk IVs (`deriveChunkIv`) and `"ZLM1"` chunk-index AAD authentication (`buildChunkAad`), uploaded with `idempotencyKey` resume recovery and exponential-backoff chunk retries.
+- **S3-Compatible Object Storage (`lib/storage.ts`)**: Replaced MongoDB Base64 storage (deprecated `/api/upload` returns `410 Gone`; `POST /api/messages` rejects `data:` payloads) with `S3StorageProvider` (AWS S3, Cloudflare R2, Backblaze B2, MinIO) supporting private buckets, short-lived SigV4 presigned PUT/GET URLs, and S3 multipart uploads, plus a private signed local-disk fallback (`LocalPrivateStorageProvider` outside `public/`).
+- **Authenticated Streaming, Deletion & Expiration Lifecycle**: `/api/media/download` and `/api/media/blob` enforce session auth, chat membership, `deletedFor`/`deletedForEveryone`, and expiry before issuing short-lived URLs; `deleteForEveryone` and `POST /api/media/cleanup` purge expired and orphaned objects from storage while preserving peer access on `deleteForMe` and read compatibility for legacy Base64 attachments.
 
 ---
 
@@ -70,11 +130,11 @@ Zline v3.0 transforms the platform into an enterprise-grade, multi-device end-to
 - **1x / 1.5x / 2x Speed**: Built-in voice player supports instant speed switching with a single tap.
 - **Visual Waveform**: Audio messages render animated waveforms with seekable progress bars and exact playback timers.
 
-### 📁 5. Multi-File Attachments & 50MB Selection Limit
-- **Multi-File Selection & Drag-and-Drop**: Stage and send multiple images, documents, audio clips, archives, and code files simultaneously.
-- **Interactive Staging Strip**: Preview staged files with individual removal (`✕`), batch clearing, size usage counters, and optional message captions.
-- **50MB Cumulative Quota**: Frontend and backend enforce a strict 50MB per-selection limit with real-time size validation.
-- **Granular Progress Bar**: Live upload progress indicator tracking `Uploading file X of Y (Z%)` with automatic E2EE encryption before transmission.
+### 📁 5. Multi-File Encrypted Attachments & Resumable Uploads
+- **Multi-File Selection & Drag-and-Drop**: Stage and send multiple images, videos, documents, audio clips, archives, and code files simultaneously.
+- **Interactive Staging Strip**: Preview staged files with individual removal (`✕`), batch clearing, size usage counters, and optional E2EE captions.
+- **50MB Selection & 100MB Per-Chat Quotas**: Frontend and backend enforce configurable per-file upload limits (`MAX_UPLOAD_SIZE_MB`, default 50MB) alongside a 100MB active per-chat media cap.
+- **Client-Side E2EE & Chunked Resume**: Every attachment, thumbnail, and metadata payload is AES-256-GCM encrypted client-side before uploading via presigned S3 / authenticated streaming endpoints with `idempotencyKey` multipart resume and live progress indicators (`Uploading file X of Y (Z%)`).
 
 ### 🌐 6. Inline On-Demand Message Translation
 - **Instant Translation**: Tap the `...` menu on any message to translate it on the fly into English or Spanish using Zino AI.
@@ -118,37 +178,23 @@ Zline v3.0 transforms the platform into an enterprise-grade, multi-device end-to
 ## 🏗 Architecture
 
 ```
-                       ┌────────────────────────────────────────────────────────┐
-                       │                     CLIENT BROWSER                     │
-                       │  Next.js 14 • React • Tailwind CSS • Web Crypto (E2EE) │
-                       └───────────┬────────────────────────────────┬───────────┘
-                                   │ HTTPS / REST                   │ WebSockets / WSS
-                                   ▼                                ▼
-                 ┌───────────────────────────────────┐    ┌──────────────────┐
-                 │       Next.js API Routes          │    │ Socket.IO Server │
-                 │  (Auth, Users, Messages, AI SSE)  │    │  (WebRTC Signal) │
-                 └─────┬───────────────────────┬─────┘    └─────────┬────────┘
-                       │                       │                    │
-          ┌────────────┴────────┐              │                    ▼
-          ▼                     ▼              │           WebRTC Peer Data
-   MongoDB Atlas           NextAuth.js         │         (Encrypted Media)
-   (Encrypted Data)      (JWT / OAuth)         │
-                                               ▼
-                             ┌───────────────────────────────────┐
-                             │    Zline AI Orchestration Engine  │
-                             └─────┬───────────────────────┬─────┘
-                                   │                       │
-                                   ▼                       ▼
-                         ┌───────────────────┐   ┌───────────────────────┐
-                         │ Zino AI Engine    │   │  Tavily Search API    │
-                         │ (Platform RAG)    │   │  (URL Discovery)      │
-                         └───────────────────┘   └───────────┬───────────┘
-                                                             │
-                                                             ▼
-                                                 ┌───────────────────────┐
-                                                 │ Obscura CDP Browser   │
-                                                 │ (Rust Headless / DOM) │
-                                                 └───────────────────────┘
+                       ┌────────────────────────────────────────────────────────────────┐
+                       │                         CLIENT BROWSER                         │
+                       │ Next.js 14 • React 18 • Web Crypto E2EE • IndexedDB Outbox     │
+                       └───────┬──────────────────────────┬─────────────────────┬───────┘
+                               │ HTTPS / REST             │ Presigned PUT/GET   │ WSS + HMAC
+                               ▼                          ▼                     ▼
+                 ┌───────────────────────────┐  ┌───────────────────┐  ┌──────────────────┐
+                 │     Next.js API Routes    │  │  S3-Compatible    │  │ Socket.IO Server │
+                 │ (Auth, Messages, Media,   │  │  Object Storage   │  │ (Auth, Rooms &   │
+                 │  Cleanup & Zino AI SSE)   │  │ (Private Bucket)  │  │  WebRTC Signal)  │
+                 └─────┬───────────────┬─────┘  └───────────────────┘  └──────────────────┘
+                       │               │
+          ┌────────────┴──────┐        ▼
+          ▼                   ▼    Zino AI Engine + Tavily + Obscura CDP Browser
+   MongoDB Atlas         NextAuth.js
+ (Encrypted Envelopes  (JWT / OAuth / QR)
+  & MediaObject Meta)
 ```
 
 ---
@@ -163,12 +209,13 @@ Zline v3.0 transforms the platform into an enterprise-grade, multi-device end-to
 | **AI Intelligence** | **Zino (Zline AI)** with Built-in Platform RAG & Web Grounding |
 | **Web Scraping** | [Obscura](https://github.com/h4ckf0r0day/obscura) (Rust-based CDP Headless Browser Engine) |
 | **Search Engine** | [Tavily Search API](https://tavily.com/) |
-| **Real-Time** | [Socket.IO](https://socket.io/) (WebSockets with HMAC handshake) |
-| **VoIP / Media** | [WebRTC](https://webrtc.org/) (P2P DataChannels, STUN/TURN traversal) |
-| **Database** | [MongoDB Atlas](https://www.mongodb.com/) via Mongoose ODM (with TTL auto-purge) |
-| **Cryptography** | Native Browser [Web Crypto API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API) (RSA-OAEP 2048-bit + AES-GCM 256-bit) |
+| **Real-Time** | [Socket.IO](https://socket.io/) (WebSockets with HMAC handshake & DB authorization) |
+| **Object Storage** | S3-Compatible (`@aws-sdk/client-s3` + presigner: AWS S3, Cloudflare R2, Backblaze B2, MinIO, or private local fallback) |
+| **VoIP / Media** | [WebRTC](https://webrtc.org/) (P2P audio/video) + Chunked AES-GCM Encrypted Media Delivery |
+| **Database** | [MongoDB Atlas](https://www.mongodb.com/) via Mongoose ODM (with TTL auto-purge & compound indexes) |
+| **Cryptography** | Native [Web Crypto API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Crypto_API) (RSA-OAEP-256 + AES-256-GCM) & IndexedDB Key/Outbox Storage |
 | **Authentication** | [Auth.js / NextAuth](https://authjs.dev/) (Credentials, Google OAuth, QR Device Pairing, JWT) |
-| **Components** | [Kokonut UI](https://kokonutui.com/) (SwitchButton & Procedural Avatars), [Originkit](https://originkit.dev/) (Particle Winding Canvas) |
+| **Components** | [Kokonut UI](https://kokonutui.com/) (TypewriterTitle, SwitchButton & Procedural Avatars), [Originkit](https://originkit.dev/) (Particle Winding Canvas), [Motion](https://motion.dev/) |
 
 ---
 
@@ -182,30 +229,35 @@ zline/
 │   │   ├── ai/chat/             # Zino AI streaming, Platform RAG & Obscura orchestration
 │   │   ├── auth/                # NextAuth credential, session & socket-token routes
 │   │   ├── calls/               # Call history & WebRTC call logging
+│   │   ├── chats/               # Conversations list & Chat Request accept/decline route
 │   │   ├── devices/             # Multi-device key distribution & QR pairing routes
 │   │   ├── link-preview/        # OpenGraph metadata parser with SSRF protection
-│   │   ├── messages/            # Message persistence, TTL expiry & E2EE envelope storage
+│   │   ├── media/               # E2EE upload (init/chunk/complete/abort), signed download, blob & cleanup
+│   │   ├── messages/            # Message persistence, cursor pagination, delta sync & E2EE envelopes
 │   │   ├── reactions/           # Emoji reaction handling
-│   │   ├── users/               # Profile, avatar, settings & block routes
-│   │   └── upload/              # Multi-file upload with 50MB validation
+│   │   ├── users/               # Profile, username availability, avatar, settings & block routes
+│   │   └── upload/              # Deprecated plaintext Base64 upload endpoint (410 Gone)
 │   ├── chat/                    # Core responsive messaging & calling dashboard
 │   ├── globals.css              # Tailwind v4 styles, custom tokens & animations
 │   ├── layout.tsx               # Root layout with ThemeProvider, Auth & SEO Schema
 │   ├── loading.tsx              # Originkit Particle Winding global loading stage
-│   └── page.tsx                 # High-converting product landing page
+│   └── page.tsx                 # Midnight black product landing page
 ├── components/
-│   ├── landing/                 # Navbar, Hero, Features, Showcase, Security, CTA
+│   ├── kokonutui/               # TypewriterTitle hero heading component
+│   ├── landing/                 # Navbar, Hero, Features, Showcase, Security, About, CTA, Footer
 │   ├── originkit/ui/            # Particle Winding 3D canvas engine
 │   ├── AiIcon.tsx               # Brand AI Platform vector component
 │   ├── CallModal.tsx            # 1-on-1 WebRTC audio/video call modal
 │   ├── DevicePairingModal.tsx   # QR code companion pairing modal
+│   ├── EncryptedMediaView.tsx   # Client-side E2EE media decryptor/viewer + legacy Base64 compat
 │   ├── GroupCallModal.tsx       # Multi-peer group WebRTC call modal
 │   ├── LinkPreviewCard.tsx      # OpenGraph rich link card with in-memory caching
 │   ├── LoadingAnimation.tsx     # Reusable full-screen and inline loading states
 │   ├── MessageActions.tsx       # Context actions (Reply, Copy, Translate, Pin, Star, Delete)
-│   ├── SettingsPanel.tsx        # Settings (Privacy, Appearance, Security, Linked Devices, E2EE)
+│   ├── SettingsPanel.tsx        # Settings (Privacy, Appearance, Security, Linked Devices, About)
 │   ├── SwitchButton.tsx         # Kokonut UI animated circular theme switcher
 │   ├── UserAvatar.tsx           # Multi-provider avatar renderer (URL, Kokonut, SVG)
+│   ├── UsernameModal.tsx        # @username onboarding & handle editor modal
 │   ├── VoicePlayer.tsx          # Waveform audio player with 1x/1.5x/2x speed controls
 │   └── VoiceRecorder.tsx        # In-browser audio note recorder
 ├── docker-compose.obscura.yml   # Obscura Rust Headless Browser container
@@ -213,12 +265,26 @@ zline/
 │   ├── ai/                      # AI prompts, streaming parsers, and knowledge base
 │   ├── crypto.ts                # Client-side RSA-OAEP & AES-GCM multi-device cryptography
 │   ├── db.ts                    # MongoDB connection pooling
-│   ├── models/                  # Mongoose models (User, Chat, Message, Device, DevicePairing)
+│   ├── mediaAccess.ts           # Media chat-membership, block & quota guards
+│   ├── mediaCleanup.ts          # Storage object deletion & expired/orphan cleanup
+│   ├── mediaClient.ts           # Resumable encrypted upload & download orchestrator
+│   ├── mediaCrypto.ts           # AES-256-GCM chunk/metadata E2EE & client thumbnailing
+│   ├── messageSync.ts           # Monotonic receipt status, cursors & deterministic merge helpers
+│   ├── models/                  # Mongoose models (User, Chat, Message, MediaObject, Device, DevicePairing)
 │   ├── obscura/                 # CDP client & DOM content extractor
+│   ├── offlineQueue.ts          # IndexedDB outbound message queue with exponential backoff
+│   ├── push.ts                  # Privacy-preserving Web Push notifications
+│   ├── rateLimit.ts             # Sliding-window IP & user rate limiter
 │   ├── searchClassifier.ts      # Heuristic query intent detector
-│   └── tavily.ts                # Tavily search discovery integration
+│   ├── security.ts              # Secret enforcement, HMAC signing, JWK & SSRF validation
+│   ├── storage.ts               # S3-compatible & private local signed storage abstraction
+│   ├── tavily.ts                # Tavily search discovery integration
+│   └── username.ts              # Username normalization, regex & reserved handle rules
 ├── scripts/
-│   └── test-crypto-v3.ts        # 18-scenario automated cryptographic test suite
+│   ├── test-crypto-v3.ts        # 18-scenario E2EE cryptographic test suite
+│   ├── test-phase1-security.ts  # 45-scenario backend & Socket.IO security test suite
+│   ├── test-phase2-reliability.ts # 35-scenario messaging reliability & sync test suite
+│   └── test-phase3-media.ts     # 11-scenario media encryption, S3 & cleanup test suite
 ├── socket-server/               # Standalone Node.js / Socket.IO signaling server
 └── public/                      # Static assets, SVG logos, AI icons, service worker
 ```
@@ -265,6 +331,21 @@ NVIDIA_MODEL=nvidia/nemotron-3.5-bolt-e4b
 # ==========================================
 TAVILY_API_KEY=your-tavily-api-key
 OBSCURA_CDP_URL=http://127.0.0.1:9222
+
+# ==========================================
+# Encrypted Media Object Storage (Phase 3)
+# ==========================================
+# "s3" (AWS S3 / Cloudflare R2 / Backblaze B2 / MinIO) or "local" (signed private disk)
+STORAGE_PROVIDER=s3
+STORAGE_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
+STORAGE_REGION=auto
+STORAGE_BUCKET=zline-private-media
+STORAGE_ACCESS_KEY_ID=your-s3-access-key
+STORAGE_SECRET_ACCESS_KEY=your-s3-secret-key
+STORAGE_FORCE_PATH_STYLE=false
+STORAGE_SIGNED_URL_TTL_SECONDS=60
+MAX_UPLOAD_SIZE_MB=50
+CRON_SECRET=your-random-cron-secret-32-chars-min
 ```
 
 ---
@@ -278,12 +359,15 @@ cd zline
 npm install
 ```
 
-### 2. Run Cryptographic Verification Suite
-Verify the multi-device E2EE v3.0 pipeline, key wrapping, and tamper resistance:
+### 2. Run Verification Suites
+Verify cryptography, backend/socket security, messaging reliability, and encrypted media delivery:
 ```bash
 npm run test:crypto
+npx tsx scripts/test-phase1-security.ts
+npx tsx scripts/test-phase2-reliability.ts
+npx tsx scripts/test-phase3-media.ts
 ```
-*Expected: 18 passed, 0 failed.*
+*Expected: 18/18 crypto, 45/45 Phase 1, 35/35 Phase 2, and 11/11 Phase 3 passing.*
 
 ### 3. Start the Next.js Development Server
 ```bash
@@ -301,26 +385,14 @@ npm run start
 
 ## 🧪 Security & Verification Testing
 
-Zline includes an automated test suite verifying every layer of the cryptographic envelope architecture:
+Zline includes four automated verification suites covering cryptography, backend authorization, messaging reliability, and encrypted media storage:
 
-```bash
-npm run test:crypto
-```
-
-Covered security scenarios:
-- **Test 1**: Ephemeral AES-GCM message key generation & multi-device RSA-OAEP wrapping.
-- **Tests 2 & 3**: Independent decryption by primary and companion recipient devices.
-- **Test 3b**: Cross-device history synchronization across sender's other devices.
-- **Tests 4 & 5**: Offline device queuing and automatic recovery upon reconnecting.
-- **Tests 6, 7 & 13**: Dynamic QR pairing challenge verification, TTL expiry, and anti-replay defense.
-- **Test 8**: Private key isolation & unauthorized envelope access rejection.
-- **Tests 9 & 9b**: Immediate device revocation and exclusion from subsequent key envelopes.
-- **Tests 10 & 11**: AES-GCM ciphertext and IV tampering detection (fails closed).
-- **Test 12**: Envelope substitution attack defense.
-- **Test 14**: SHA-256 public key fingerprint immutability against MITM.
-- **Test 15**: Seamless backward compatibility with legacy v2.0 envelopes.
-- **Test 16**: High-throughput concurrent multi-device encryption without race conditions.
-- **Test 17**: Zero-knowledge verification ensuring database stores zero plaintext or private keys.
+| Suite | Command | Coverage | Result |
+|---|---|---|---|
+| **E2EE v3.0 Crypto** | `npm run test:crypto` | Key wrapping, companion pairing, revocation, tamper detection, v2 compat | **18 passed** |
+| **Phase 1 Security** | `npx tsx scripts/test-phase1-security.ts` | Socket.IO HMAC auth, room/key access control, QR pairing, push privacy, WebRTC auth | **45 passed** |
+| **Phase 2 Reliability** | `npx tsx scripts/test-phase2-reliability.ts` | Group/private receipts, cursor pagination, delta sync, IndexedDB outbox & idempotency | **35 passed** |
+| **Phase 3 Media** | `npx tsx scripts/test-phase3-media.ts` | Client media/chunk E2EE, S3 & private disk storage, multipart resume, deletion/expiry cleanup | **11 passed** |
 
 ---
 

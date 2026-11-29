@@ -2,9 +2,10 @@ import React from "react";
 
 interface LogoProps {
   className?: string;
+  forceWhite?: boolean;
 }
 
-export default function Logo({ className = "h-8 w-auto" }: LogoProps) {
+export default function Logo({ className = "h-8 w-auto", forceWhite = false }: LogoProps) {
   return (
     <svg 
       xmlns="http://www.w3.org/2000/svg" 
@@ -19,7 +20,7 @@ export default function Logo({ className = "h-8 w-auto" }: LogoProps) {
             <g>
               <g transform="matrix(1 0 0 1 0 0)">
                 <path 
-                  className="fill-[#241f1f] dark:fill-white transition-colors duration-200" 
+                  className={`${forceWhite ? "fill-white" : "fill-[#241f1f] dark:fill-white"} transition-colors duration-200`} 
                   transform="translate(-100, -100)" 
                   d="M 79.2622 119.8227 L 104.313 82.6465 L 79.9106 82.6465 L 87.8315 71.9175 L 119.73 71.9175 L 119.73 80.1836 L 94.4409 117.353 L 120.7378 117.353 L 112.8169 128.0825 L 79.2622 128.0825 L 79.2622 119.8227 Z"
                 />

@@ -1,7 +1,7 @@
 # High-Level Design (HLD) — Zline
 
 **System Name:** Zline Communication Platform  
-**Architecture Version:** v3.0  
+**Architecture Version:** v4.0  
 **Author:** Muhammed Sahil  
 **Date:** November 2026  
 **Status:** Approved / Active Architecture  
@@ -301,3 +301,47 @@ erDiagram
 ### 4.2 Security & Network Isolation
 - **SSRF Defense:** The `/api/link-preview` route isolates the server from internal network introspection by running strict IP checks against RFC 1918 private subnets, loopback interfaces (`127.0.0.1`), and link-local addresses (`169.254.169.254`).
 - **Fail-Closed Decryption:** If an AES-GCM tag or IV is tampered with, decryption fails cleanly with a cryptographic error without attempting insecure fallbacks.
+
+---
+
+## 5. User & Chat Privacy Architecture (v4.0)
+
+### 5.1 Privacy Discovery State Machine
+
+```mermaid
+flowchart TD
+    A["User A types search"] --> B{"Is query empty or < 2 chars?"}
+    B -- Yes --> C["Return empty list (Zero directory exposure)"]
+    B -- No --> D["Clean handle: strip @, lowercase, trim"]
+    D --> E["Regex prefix search on username ONLY"]
+    E --> F["Project: _id, name, username, image, isOnline, lastSeen"]
+    F --> G["Suppress: email, password, blockedUsers, settings"]
+```
+
+### 5.2 Chat Request & Acceptance State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: User A sends first message to User B
+    Pending --> Accepted: User B clicks [Accept Request]
+    Pending --> Declined: User B clicks [Decline Request]
+    
+    state Pending {
+        [*] --> RequesterPermitted
+        RequesterPermitted: User A can send initial messages
+        RequesterPermitted: User B message input locked
+        RequesterPermitted: WebRTC audio/video calls blocked
+    }
+    
+    state Accepted {
+        [*] --> FullAccess
+        FullAccess: Both users can message freely
+        FullAccess: WebRTC audio/video calls enabled
+    }
+    
+    state Declined {
+        [*] --> Locked
+        Locked: Both users blocked from messaging
+        Locked: WebRTC calls blocked
+    }
+```

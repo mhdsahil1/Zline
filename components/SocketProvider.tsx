@@ -90,8 +90,8 @@ export const SocketProvider = ({ children }: { children: React.ReactNode }) => {
       });
 
       // ─── Multi-Device List Updated Event ───────────────────────────────
-      socketInstance.on("device_list_updated", () => {
-        window.dispatchEvent(new CustomEvent("zline:devices_updated"));
+      socketInstance.on("device_list_updated", (data?: { userId?: string }) => {
+        window.dispatchEvent(new CustomEvent("zline:devices_updated", { detail: data }));
       });
 
       socketInstance.on("disconnect", (reason) => {

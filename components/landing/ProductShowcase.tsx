@@ -31,17 +31,17 @@ export default function ProductShowcase() {
   ];
 
   return (
-    <section id="product" className="py-20 md:py-32">
+    <section id="product" className="py-20 md:py-32 bg-[#000000]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Heading */}
         <div className="text-center max-w-3xl mx-auto space-y-4 mb-12">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-100/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold tracking-wide uppercase">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0a0a0d] border border-white/10 text-blue-400 text-xs font-semibold tracking-wide uppercase">
             Interactive Showcase
           </div>
-          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-gray-900 dark:text-white tracking-tight">
+          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight">
             See Zline in Action
           </h2>
-          <p className="text-base sm:text-lg text-gray-600 dark:text-zinc-400 max-w-2xl mx-auto leading-relaxed">
+          <p className="text-base sm:text-lg text-neutral-400 max-w-2xl mx-auto leading-relaxed">
             Experience the thoughtful details that make chatting, calling, and collaborating feel completely effortless.
           </p>
         </div>
@@ -59,7 +59,7 @@ export default function ProductShowcase() {
                 className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-xl text-sm font-medium transition-all duration-150 cursor-pointer ${
                   isActive
                     ? "bg-blue-600 text-white shadow-md shadow-blue-600/20"
-                    : "bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-700"
+                    : "bg-[#0a0a0d] text-neutral-300 border border-white/10 hover:bg-white/10"
                 }`}
               >
                 <Icon className="w-4 h-4" />
@@ -70,20 +70,20 @@ export default function ProductShowcase() {
         </div>
 
         {/* Tab Content Display Area */}
-        <div className="max-w-4xl mx-auto rounded-3xl border border-gray-200/90 dark:border-white/10 bg-white dark:bg-[#181515] shadow-2xl p-6 sm:p-10 overflow-hidden">
+        <div className="max-w-4xl mx-auto rounded-3xl border border-white/10 bg-[#050507] shadow-2xl p-6 sm:p-10 overflow-hidden">
           {/* TAB 1: Encrypted Chat */}
           {activeTab === "chat" && (
             <div className="space-y-6 animate-in fade-in zoom-in-98 duration-150">
-              <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-zinc-800">
+              <div className="flex items-center justify-between pb-4 border-b border-white/10">
                 <div>
-                  <h3 className="text-lg font-bold text-gray-900 dark:text-white">
+                  <h3 className="text-lg font-bold text-white">
                     End-to-End Encrypted Group & 1-on-1 Messages
                   </h3>
-                  <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                  <p className="text-xs text-neutral-400 mt-0.5">
                     Live WebSockets socket connection with instant presence status and delivery indicators
                   </p>
                 </div>
-                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-green-50 dark:bg-green-950/40 text-green-700 dark:text-green-300 text-xs font-semibold border border-green-200/60 dark:border-green-900/40">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-green-950/40 text-green-300 text-xs font-semibold border border-green-500/20">
                   <span className="w-2 h-2 rounded-full bg-green-500 animate-pulse" />
                   Live Sync
                 </span>
@@ -95,14 +95,14 @@ export default function ProductShowcase() {
                   <div className="w-8 h-8 rounded-full bg-blue-600 text-white text-xs font-bold flex items-center justify-center flex-shrink-0">
                     A
                   </div>
-                  <div className="bg-gray-100 dark:bg-zinc-800/90 rounded-2xl rounded-bl-xs p-3.5 max-w-[80%]">
-                    <div className="text-[11px] font-bold text-blue-600 dark:text-blue-400 mb-0.5">
+                  <div className="bg-[#0d0d10] border border-white/10 rounded-2xl rounded-bl-xs p-3.5 max-w-[80%]">
+                    <div className="text-[11px] font-bold text-blue-400 mb-0.5">
                       Alex Rivera
                     </div>
-                    <p className="text-xs text-gray-800 dark:text-zinc-200 leading-relaxed">
+                    <p className="text-xs text-neutral-200 leading-relaxed">
                       Just tested the web socket token auth. Connection handshakes are under 8ms across regions!
                     </p>
-                    <div className="text-[10px] text-gray-400 text-right mt-1">10:48 AM</div>
+                    <div className="text-[10px] text-neutral-500 text-right mt-1">10:48 AM</div>
                   </div>
                 </div>
 
@@ -123,21 +123,21 @@ export default function ProductShowcase() {
                     S
                   </div>
                   <div>
-                    <div className="bg-gray-100 dark:bg-zinc-800/90 rounded-2xl rounded-bl-xs p-3.5 max-w-[80%]">
-                      <div className="text-[11px] font-bold text-purple-600 dark:text-purple-400 mb-0.5">
+                    <div className="bg-[#0d0d10] border border-white/10 rounded-2xl rounded-bl-xs p-3.5 max-w-[80%]">
+                      <div className="text-[11px] font-bold text-purple-400 mb-0.5">
                         Sarah Jenkins
                       </div>
-                      <p className="text-xs text-gray-800 dark:text-zinc-200 leading-relaxed">
+                      <p className="text-xs text-neutral-200 leading-relaxed">
                         The real-time typing indicators are super crisp too. Feels just like a native desktop app.
                       </p>
-                      <div className="text-[10px] text-gray-400 text-right mt-1">10:50 AM</div>
+                      <div className="text-[10px] text-neutral-500 text-right mt-1">10:50 AM</div>
                     </div>
                     {/* Reactions */}
                     <div className="flex items-center gap-1 mt-1.5 ml-1">
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-900/40 border border-blue-200 dark:border-blue-700 text-xs text-blue-700 dark:text-blue-300 font-medium">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-950/40 border border-blue-500/30 text-xs text-blue-300 font-medium">
                         👍 <span>4</span>
                       </span>
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gray-100 dark:bg-zinc-800 border border-gray-200 dark:border-zinc-700 text-xs text-gray-700 dark:text-zinc-300 font-medium">
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#0d0d10] border border-white/10 text-xs text-neutral-300 font-medium">
                         🔥 <span>2</span>
                       </span>
                     </div>
@@ -150,22 +150,22 @@ export default function ProductShowcase() {
           {/* TAB 2: HD WebRTC Calling */}
           {activeTab === "calling" && (
             <div className="space-y-6 animate-in fade-in zoom-in-98 duration-150">
-              <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-zinc-800">
+              <div className="flex items-center justify-between pb-4 border-b border-white/10">
                 <div>
-                  <h3 className="text-lg font-bold text-gray-900 dark:text-white">
+                  <h3 className="text-lg font-bold text-white">
                     High-Definition Peer-to-Peer Voice & Video Calls
                   </h3>
-                  <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                  <p className="text-xs text-neutral-400 mt-0.5">
                     WebRTC direct peer connections with adaptive audio codec & low-latency video
                   </p>
                 </div>
-                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-purple-50 dark:bg-purple-950/40 text-purple-700 dark:text-purple-300 text-xs font-semibold border border-purple-200/60 dark:border-purple-900/40">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-purple-950/40 text-purple-300 text-xs font-semibold border border-purple-500/20">
                   HD WebRTC Active
                 </span>
               </div>
 
               {/* Calling Simulation Card */}
-              <div className="relative rounded-2xl bg-gradient-to-br from-zinc-900 to-black p-8 text-center text-white overflow-hidden max-w-xl mx-auto shadow-xl">
+              <div className="relative rounded-2xl bg-[#000000] border border-white/10 p-8 text-center text-white overflow-hidden max-w-xl mx-auto shadow-xl">
                 <div className="w-20 h-20 rounded-full bg-gradient-to-tr from-blue-600 to-purple-600 text-white font-bold text-3xl flex items-center justify-center mx-auto mb-4 ring-4 ring-blue-500/30 animate-pulse">
                   S
                 </div>
@@ -180,14 +180,14 @@ export default function ProductShowcase() {
                   <button
                     type="button"
                     aria-label="Mute audio"
-                    className="p-3.5 rounded-full bg-zinc-800/80 hover:bg-zinc-700 text-white transition-colors"
+                    className="p-3.5 rounded-full bg-[#111115] hover:bg-white/10 border border-white/10 text-white transition-colors"
                   >
                     <Volume2 className="w-5 h-5" />
                   </button>
                   <button
                     type="button"
                     aria-label="Toggle video"
-                    className="p-3.5 rounded-full bg-zinc-800/80 hover:bg-zinc-700 text-white transition-colors"
+                    className="p-3.5 rounded-full bg-[#111115] hover:bg-white/10 border border-white/10 text-white transition-colors"
                   >
                     <Video className="w-5 h-5" />
                   </button>
@@ -206,16 +206,16 @@ export default function ProductShowcase() {
           {/* TAB 3: Audio Notes & Media Sharing */}
           {activeTab === "voice" && (
             <div className="space-y-6 animate-in fade-in zoom-in-98 duration-150">
-              <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-zinc-800">
+              <div className="flex items-center justify-between pb-4 border-b border-white/10">
                 <div>
-                  <h3 className="text-lg font-bold text-gray-900 dark:text-white">
+                  <h3 className="text-lg font-bold text-white">
                     Integrated Audio Notes & File Previews
                   </h3>
-                  <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                  <p className="text-xs text-neutral-400 mt-0.5">
                     Record voice messages with live waveform visualization and preview media inline
                   </p>
                 </div>
-                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold border border-blue-200/60 dark:border-blue-900/40">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-950/40 text-blue-300 text-xs font-semibold border border-blue-500/20">
                   Rich Media
                 </span>
               </div>
@@ -223,12 +223,12 @@ export default function ProductShowcase() {
               {/* Audio & Media Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-2xl mx-auto py-2">
                 {/* Voice Note Demo */}
-                <div className="p-4 rounded-2xl bg-gray-50 dark:bg-zinc-850 border border-gray-200/80 dark:border-zinc-750 space-y-3">
-                  <div className="text-xs font-bold text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
-                    <Mic className="w-4 h-4 text-blue-600" />
+                <div className="p-4 rounded-2xl bg-[#0a0a0d] border border-white/10 space-y-3">
+                  <div className="text-xs font-bold text-neutral-300 flex items-center gap-1.5">
+                    <Mic className="w-4 h-4 text-blue-500" />
                     <span>Voice Message Recording</span>
                   </div>
-                  <div className="flex items-center gap-3 bg-white dark:bg-zinc-900 p-3 rounded-xl border border-gray-200/60 dark:border-zinc-800">
+                  <div className="flex items-center gap-3 bg-[#000000] p-3 rounded-xl border border-white/10">
                     <button
                       type="button"
                       aria-label="Play sample audio"
@@ -245,30 +245,30 @@ export default function ProductShowcase() {
                         />
                       ))}
                     </div>
-                    <span className="text-[10px] font-mono text-gray-500">0:36</span>
+                    <span className="text-[10px] font-mono text-neutral-400">0:36</span>
                   </div>
                 </div>
 
                 {/* File Attachment Demo */}
-                <div className="p-4 rounded-2xl bg-gray-50 dark:bg-zinc-850 border border-gray-200/80 dark:border-zinc-750 space-y-3">
-                  <div className="text-xs font-bold text-gray-700 dark:text-zinc-300 flex items-center gap-1.5">
-                    <FileText className="w-4 h-4 text-purple-600" />
+                <div className="p-4 rounded-2xl bg-[#0a0a0d] border border-white/10 space-y-3">
+                  <div className="text-xs font-bold text-neutral-300 flex items-center gap-1.5">
+                    <FileText className="w-4 h-4 text-purple-500" />
                     <span>Inline Document Preview</span>
                   </div>
-                  <div className="flex items-center gap-3 bg-white dark:bg-zinc-900 p-3 rounded-xl border border-gray-200/60 dark:border-zinc-800">
-                    <div className="w-8 h-8 rounded-lg bg-purple-100 dark:bg-purple-950/40 text-purple-600 flex items-center justify-center flex-shrink-0">
+                  <div className="flex items-center gap-3 bg-[#000000] p-3 rounded-xl border border-white/10">
+                    <div className="w-8 h-8 rounded-lg bg-purple-950/40 text-purple-400 flex items-center justify-center flex-shrink-0">
                       <FileText className="w-4 h-4" />
                     </div>
                     <div className="min-w-0 flex-1">
-                      <div className="text-xs font-semibold text-gray-900 dark:text-white truncate">
+                      <div className="text-xs font-semibold text-white truncate">
                         Product_Roadmap_2026.pdf
                       </div>
-                      <div className="text-[10px] text-gray-400">3.4 MB • PDF</div>
+                      <div className="text-[10px] text-neutral-500">3.4 MB • PDF</div>
                     </div>
                     <button
                       type="button"
                       aria-label="Download document"
-                      className="text-blue-600 hover:text-blue-700 p-1"
+                      className="text-blue-400 hover:text-blue-300 p-1"
                     >
                       <Download className="w-4 h-4" />
                     </button>
@@ -281,48 +281,48 @@ export default function ProductShowcase() {
           {/* TAB 4: Message Controls & Management */}
           {activeTab === "management" && (
             <div className="space-y-6 animate-in fade-in zoom-in-98 duration-150">
-              <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-zinc-800">
+              <div className="flex items-center justify-between pb-4 border-b border-white/10">
                 <div>
-                  <h3 className="text-lg font-bold text-gray-900 dark:text-white">
+                  <h3 className="text-lg font-bold text-white">
                     Granular Conversation Controls
                   </h3>
-                  <p className="text-xs text-gray-500 dark:text-zinc-400 mt-0.5">
+                  <p className="text-xs text-neutral-400 mt-0.5">
                     Edit sent messages, pin notices to header, star items, or delete for everyone
                   </p>
                 </div>
-                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-xs font-semibold border border-rose-200/60 dark:border-rose-900/40">
+                <span className="hidden sm:inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-950/40 text-rose-300 text-xs font-semibold border border-rose-500/20">
                   Full Ownership
                 </span>
               </div>
 
               {/* Management Demos */}
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 max-w-2xl mx-auto py-2">
-                <div className="p-4 rounded-xl bg-gray-50 dark:bg-zinc-850 border border-gray-200/60 dark:border-zinc-800 text-center space-y-2">
-                  <div className="w-9 h-9 rounded-full bg-blue-100 dark:bg-blue-950/40 text-blue-600 flex items-center justify-center mx-auto">
+                <div className="p-4 rounded-xl bg-[#0a0a0d] border border-white/10 text-center space-y-2">
+                  <div className="w-9 h-9 rounded-full bg-blue-950/40 text-blue-400 flex items-center justify-center mx-auto">
                     <Edit2 className="w-4 h-4" />
                   </div>
-                  <div className="text-xs font-bold text-gray-900 dark:text-white">Edit Messages</div>
-                  <p className="text-[11px] text-gray-500 dark:text-zinc-400">
+                  <div className="text-xs font-bold text-white">Edit Messages</div>
+                  <p className="text-[11px] text-neutral-400">
                     Fix typos after sending with clear &apos;edited&apos; history.
                   </p>
                 </div>
 
-                <div className="p-4 rounded-xl bg-gray-50 dark:bg-zinc-850 border border-gray-200/60 dark:border-zinc-800 text-center space-y-2">
-                  <div className="w-9 h-9 rounded-full bg-amber-100 dark:bg-amber-950/40 text-amber-600 flex items-center justify-center mx-auto">
+                <div className="p-4 rounded-xl bg-[#0a0a0d] border border-white/10 text-center space-y-2">
+                  <div className="w-9 h-9 rounded-full bg-amber-950/40 text-amber-400 flex items-center justify-center mx-auto">
                     <Pin className="w-4 h-4 rotate-45" />
                   </div>
-                  <div className="text-xs font-bold text-gray-900 dark:text-white">Pin Announcements</div>
-                  <p className="text-[11px] text-gray-500 dark:text-zinc-400">
+                  <div className="text-xs font-bold text-white">Pin Announcements</div>
+                  <p className="text-[11px] text-neutral-400">
                     Keep important notices pinned to the header for quick reference.
                   </p>
                 </div>
 
-                <div className="p-4 rounded-xl bg-gray-50 dark:bg-zinc-850 border border-gray-200/60 dark:border-zinc-800 text-center space-y-2">
-                  <div className="w-9 h-9 rounded-full bg-yellow-100 dark:bg-yellow-950/40 text-yellow-600 flex items-center justify-center mx-auto">
+                <div className="p-4 rounded-xl bg-[#0a0a0d] border border-white/10 text-center space-y-2">
+                  <div className="w-9 h-9 rounded-full bg-yellow-950/40 text-yellow-400 flex items-center justify-center mx-auto">
                     <Star className="w-4 h-4 fill-yellow-500" />
                   </div>
-                  <div className="text-xs font-bold text-gray-900 dark:text-white">Starred Messages</div>
-                  <p className="text-[11px] text-gray-500 dark:text-zinc-400">
+                  <div className="text-xs font-bold text-white">Starred Messages</div>
+                  <p className="text-[11px] text-neutral-400">
                     Bookmark key conversations to review anytime from the sidebar.
                   </p>
                 </div>

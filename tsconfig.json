@@ -37,6 +37,8 @@
     "**/*.mts"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    "socket-server/node_modules",
+    "socket-server/dist"
   ]
 }

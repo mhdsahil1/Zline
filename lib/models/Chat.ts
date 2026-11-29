@@ -10,6 +10,7 @@ export interface IChat extends Document {
   disappearingTimer?: number; // Retention duration in seconds (max 7 days: 604800). Default: 604800
   status: "pending" | "accepted" | "declined";
   requestedBy?: mongoose.Types.ObjectId;
+  lastReadAt?: Map<string, Date>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -29,8 +30,11 @@ const chatSchema = new Schema<IChat>(
       default: "accepted",
     },
     requestedBy: { type: Schema.Types.ObjectId, ref: "User" },
+    lastReadAt: { type: Map, of: Date, default: () => new Map() },
   },
   { timestamps: true }
 );
+
+chatSchema.index({ users: 1, updatedAt: -1 });
 
 export const Chat: Model<IChat> = mongoose.models.Chat || mongoose.model<IChat>("Chat", chatSchema);

@@ -126,12 +126,16 @@ export default function RootLayout({
               try {
                 var stored = localStorage.getItem('zline_theme');
                 var prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-                if (stored === 'dark' || (!stored && prefersDark) || (stored === 'system' && prefersDark)) {
-                  document.documentElement.classList.add('dark');
+                if (stored === 'midnight') {
+                  document.documentElement.classList.add('dark', 'midnight');
                   document.documentElement.classList.remove('light');
                   document.documentElement.style.colorScheme = 'dark';
+                } else if (stored === 'dark' || (!stored && prefersDark) || (stored === 'system' && prefersDark)) {
+                  document.documentElement.classList.add('dark');
+                  document.documentElement.classList.remove('light', 'midnight');
+                  document.documentElement.style.colorScheme = 'dark';
                 } else {
-                  document.documentElement.classList.remove('dark');
+                  document.documentElement.classList.remove('dark', 'midnight');
                   document.documentElement.classList.add('light');
                   document.documentElement.style.colorScheme = 'light';
                 }

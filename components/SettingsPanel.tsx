@@ -6,12 +6,14 @@ import {
   Eye, EyeOff, Volume2, VolumeX, Monitor, Moon, Sun, ChevronRight,
   Trash2, AlertTriangle, CheckCircle, Camera, Sparkles, Smartphone,
   Laptop, Tablet, Globe, QrCode, Edit3, CheckCircle2, RefreshCw, Key,
-  SlidersHorizontal, Type, Columns
+  SlidersHorizontal, Type, Columns, Info, ShieldCheck, MoonStar
 } from "lucide-react";
-import { signOut } from "next-auth/react";
+import { signOut, useSession } from "next-auth/react";
 import { useSocket } from "@/components/SocketProvider";
+import Logo from "@/components/Logo";
 import UserAvatar from "@/components/UserAvatar";
 import AvatarModal from "@/components/AvatarModal";
+import UsernameModal from "@/components/UsernameModal";
 import { useTheme } from "@/components/ThemeProvider";
 import SwitchButton from "@/components/SwitchButton";
 import DevicePairingModal from "@/components/DevicePairingModal";
@@ -24,6 +26,7 @@ interface SettingsPanelProps {
 }
 
 export default function SettingsPanel({ isOpen, onClose, session }: SettingsPanelProps) {
+  const { update: updateSession } = useSession();
   const { socket } = useSocket();
   const { theme: activeTheme, resolvedTheme, setTheme } = useTheme();
   const [activeSection, setActiveSection] = useState<string | null>(null);
@@ -32,6 +35,7 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [showAvatarModal, setShowAvatarModal] = useState(false);
+  const [showUsernameModal, setShowUsernameModal] = useState(false);
 
   // Delete account state
   const [authProviders, setAuthProviders] = useState<string[]>([]);
@@ -197,17 +201,21 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
       setDeleteError("");
       setDeleteSuccess(false);
     }
-  }, [isOpen, fetchSettings, fetchBlocked]);
+  }, [isOpen, fetchSettings, fetchBlocked, fetchDevices]);
 
   // Apply theme settings immediately
   useEffect(() => {
     if (!settings?.theme) return;
     const root = window.document.documentElement;
-    const applyTheme = (theme: string) => {
-      if (theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+    const applyTheme = (themeVal: string) => {
+      const isMidnight = themeVal === "midnight";
+      if (isMidnight || themeVal === "dark" || (themeVal === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
         root.classList.add("dark");
+        root.classList.remove("light");
+        root.classList.toggle("midnight", isMidnight);
       } else {
-        root.classList.remove("dark");
+        root.classList.remove("dark", "midnight");
+        root.classList.add("light");
       }
     };
     applyTheme(settings.theme);
@@ -215,8 +223,13 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
     if (settings.theme === "system") {
       const media = window.matchMedia("(prefers-color-scheme: dark)");
       const listener = (e: MediaQueryListEvent) => {
-        if (e.matches) root.classList.add("dark");
-        else root.classList.remove("dark");
+        if (e.matches) {
+          root.classList.add("dark");
+          root.classList.remove("light", "midnight");
+        } else {
+          root.classList.remove("dark", "midnight");
+          root.classList.add("light");
+        }
       };
       media.addEventListener("change", listener);
       return () => media.removeEventListener("change", listener);
@@ -237,6 +250,9 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
       if (res.ok) {
         const data = await res.json();
         setSettings(data.settings);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("zline:settings_updated", { detail: { settings: data.settings } }));
+        }
       }
     } catch (err) {
       console.error("Failed to update setting:", err);
@@ -369,6 +385,7 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
         { value: "system", label: "System", icon: Monitor },
         { value: "light", label: "Light", icon: Sun },
         { value: "dark", label: "Dark", icon: Moon },
+        { value: "midnight", label: "Complete Dark", icon: MoonStar },
       ];
       return (
         <div className="py-2">
@@ -394,21 +411,22 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
             />
           </div>
 
-          <div className="px-4 py-2 grid grid-cols-3 gap-2">
+          <div className="px-4 py-2 grid grid-cols-2 gap-2">
             {themes.map((t) => {
               const Icon = t.icon;
               const selected = (activeTheme || settings?.theme || "system") === t.value;
               return (
                 <button
                   key={t.value}
+                  type="button"
                   onClick={() => updateSetting("theme", t.value)}
-                  className={`flex flex-col items-center gap-1.5 py-3 px-2 rounded-xl border transition-colors ${
+                  className={`flex flex-col items-center gap-1.5 py-3 px-2 rounded-xl border transition-colors cursor-pointer ${
                     selected
                       ? "border-blue-500 bg-blue-50 dark:bg-blue-900/20"
                       : "border-gray-200 dark:border-zinc-700 hover:bg-gray-50 dark:hover:bg-zinc-800"
                   }`}
                 >
-                  <Icon className={`w-5 h-5 ${selected ? "text-blue-600 dark:text-blue-400" : "text-gray-500"}`} />
+                  <Icon className={`w-5 h-5 ${selected ? "text-blue-600 dark:text-blue-400" : "text-gray-500 dark:text-zinc-400"}`} />
                   <span className={`text-xs font-medium ${selected ? "text-blue-600 dark:text-blue-400" : "text-gray-600 dark:text-zinc-300"}`}>
                     {t.label}
                   </span>
@@ -416,6 +434,9 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
               );
             })}
           </div>
+          <p className="px-4 pt-1 text-[10px] text-gray-400 dark:text-zinc-500">
+            Complete Dark uses pure pitch-black (<span className="font-mono">#000000</span>) surfaces across chats, sidebars, and modals.
+          </p>
 
           {/* Chat Message Text Size */}
           <div className="mx-4 mt-4 p-3 bg-gray-50 dark:bg-zinc-800/60 rounded-2xl border border-gray-200/80 dark:border-zinc-700/80 space-y-2">
@@ -872,6 +893,80 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
       );
     }
 
+    if (activeSection === "about") {
+      return (
+        <div className="py-2">
+          <button
+            onClick={() => setActiveSection(null)}
+            className="flex items-center gap-2 px-4 py-2 text-xs text-gray-500 dark:text-zinc-400 hover:text-blue-600 transition-colors cursor-pointer"
+          >
+            ← Back
+          </button>
+          <h4 className="px-4 py-2 text-xs font-bold text-gray-500 dark:text-zinc-400 uppercase tracking-wider">
+            About Zline
+          </h4>
+
+          {/* Brand & Version Card */}
+          <div className="px-4 py-3">
+            <div className="bg-gray-50 dark:bg-zinc-800/60 border border-gray-200/80 dark:border-zinc-700/80 rounded-2xl p-4 flex flex-col items-center text-center space-y-2.5">
+              <Logo className="h-8 w-auto" />
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900/50 text-blue-700 dark:text-blue-300 text-[11px] font-bold">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Version 4.0.0 (Stable)</span>
+              </div>
+              <p className="text-[11px] text-gray-500 dark:text-zinc-400 leading-relaxed">
+                Private by Design. Secure by Default. Real-time messaging, peer-to-peer calling, and Zino AI with multi-device end-to-end encryption.
+              </p>
+            </div>
+          </div>
+
+          {/* Release Details */}
+          <div className="px-4 py-2 space-y-2">
+            <p className="text-[10px] font-bold text-gray-500 dark:text-zinc-400 uppercase tracking-wider">
+              System Information
+            </p>
+            <div className="rounded-xl border border-gray-200/80 dark:border-zinc-800 divide-y divide-gray-100 dark:divide-zinc-800 text-xs">
+              <div className="flex items-center justify-between px-3.5 py-2.5">
+                <span className="text-gray-500 dark:text-zinc-400">App Version</span>
+                <span className="font-semibold text-gray-900 dark:text-white">v4.0.0</span>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-2.5">
+                <span className="text-gray-500 dark:text-zinc-400">Release Track</span>
+                <span className="font-semibold text-blue-600 dark:text-blue-400">Privacy Architecture v4.0</span>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-2.5">
+                <span className="text-gray-500 dark:text-zinc-400">Cryptography</span>
+                <span className="font-semibold text-emerald-600 dark:text-emerald-400">E2EE v3.0 (RSA-2048 + AES-GCM)</span>
+              </div>
+              <div className="flex items-center justify-between px-3.5 py-2.5">
+                <span className="text-gray-500 dark:text-zinc-400">License</span>
+                <span className="font-medium text-gray-700 dark:text-zinc-300">MIT Open Source</span>
+              </div>
+            </div>
+          </div>
+
+          {/* v4.0 Highlights */}
+          <div className="px-4 py-3 space-y-2">
+            <p className="text-[10px] font-bold text-gray-500 dark:text-zinc-400 uppercase tracking-wider">
+              What&apos;s New in v4.0
+            </p>
+            <ul className="space-y-1.5 text-[11px] text-gray-600 dark:text-zinc-400 list-disc pl-4">
+              <li>Unique case-insensitive <span className="font-semibold text-gray-800 dark:text-zinc-200">@username</span> handles &amp; reserved name protection</li>
+              <li>Handle-only private discovery with strict email/name redaction</li>
+              <li>Consent-based Chat Requests with Accept / Decline &amp; call gating</li>
+              <li>Consolidated chat header dropdown &amp; midnight black landing page</li>
+            </ul>
+          </div>
+
+          <div className="px-4 py-3 text-center">
+            <p className="text-[10px] text-gray-400 dark:text-zinc-500">
+              © {new Date().getFullYear()} Zline • Built with Next.js 14 &amp; Web Crypto API
+            </p>
+          </div>
+        </div>
+      );
+    }
+
     if (activeSection === "deleteAccount") {
       // Determine auth method: if user has a password, require it.
       // If Google-only, session is proof of identity.
@@ -1088,6 +1183,7 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
       { id: "appearance", label: "Appearance", icon: Palette, desc: "Theme settings" },
       { id: "blocked", label: "Blocked Users", icon: UserX, desc: `${blockedUsers.length} blocked` },
       { id: "encryption", label: "Encryption", icon: Lock, desc: "Key fingerprints & status" },
+      { id: "about", label: "About", icon: Info, desc: "Zline v4.0.0 • Release & build info" },
     ];
 
     return (
@@ -1113,17 +1209,39 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
             </button>
             <div className="min-w-0">
               <p className="text-sm font-bold text-gray-900 dark:text-white truncate">{session?.user?.name}</p>
-              <p className="text-xs text-gray-400 dark:text-zinc-500 truncate">{session?.user?.email}</p>
+              {session?.user?.username ? (
+                <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 truncate">@{session.user.username}</p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowUsernameModal(true)}
+                  className="text-xs text-amber-500 dark:text-amber-400 font-medium hover:underline flex items-center gap-1 cursor-pointer"
+                >
+                  <span>⚠️ Claim your @username</span>
+                </button>
+              )}
+              <p className="text-[11px] text-gray-400 dark:text-zinc-500 truncate">{session?.user?.email}</p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setShowAvatarModal(true)}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors shrink-0"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>Change</span>
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowUsernameModal(true)}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 dark:bg-zinc-800 text-gray-700 dark:text-zinc-300 hover:bg-gray-200 dark:hover:bg-zinc-700 transition-colors cursor-pointer"
+              title="Edit @username"
+            >
+              <Edit3 className="w-3.5 h-3.5" />
+              <span>Handle</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAvatarModal(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors shrink-0 cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>Avatar</span>
+            </button>
+          </div>
         </div>
 
         {/* Quick Theme Switcher Item */}
@@ -1132,7 +1250,9 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
             <Palette className="w-4.5 h-4.5 text-gray-500 dark:text-zinc-400" />
             <div className="text-left">
               <p className="text-sm font-medium text-gray-900 dark:text-white">Theme</p>
-              <p className="text-[10px] text-gray-400 dark:text-zinc-500 capitalize">{resolvedTheme} mode</p>
+              <p className="text-[10px] text-gray-400 dark:text-zinc-500 capitalize">
+                {activeTheme === "midnight" ? "Complete Dark mode" : `${resolvedTheme} mode`}
+              </p>
             </div>
           </div>
           <SwitchButton
@@ -1191,6 +1311,17 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
             </div>
           </button>
         </div>
+
+        {/* Version Stamp */}
+        <div className="px-4 py-4 border-t border-gray-100 dark:border-zinc-800 text-center">
+          <button
+            type="button"
+            onClick={() => setActiveSection("about")}
+            className="text-[11px] font-medium text-gray-400 dark:text-zinc-500 hover:text-blue-600 dark:hover:text-blue-400 transition-colors cursor-pointer"
+          >
+            Zline v4.0.0 • E2EE v3.0
+          </button>
+        </div>
       </div>
     );
   };
@@ -1222,6 +1353,22 @@ export default function SettingsPanel({ isOpen, onClose, session }: SettingsPane
         isOpen={showAvatarModal}
         onClose={() => setShowAvatarModal(false)}
         initialName={session?.user?.name}
+      />
+
+      <UsernameModal
+        isOpen={showUsernameModal}
+        onClose={() => setShowUsernameModal(false)}
+        currentUsername={session?.user?.username}
+        onSuccess={async (newHandle) => {
+          if (session?.user) {
+            session.user.username = newHandle;
+          }
+          if (updateSession) {
+            try {
+              await updateSession({ username: newHandle });
+            } catch {}
+          }
+        }}
       />
     </div>
   );

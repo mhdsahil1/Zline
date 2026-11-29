@@ -9,9 +9,9 @@ import Footer from "@/components/landing/Footer";
 
 export default function LandingPage() {
   return (
-    <div className="min-h-screen bg-white dark:bg-[#121010] text-gray-900 dark:text-white flex flex-col selection:bg-blue-600 selection:text-white antialiased">
+    <div className="dark min-h-screen bg-[#000000] text-white flex flex-col selection:bg-blue-600 selection:text-white antialiased">
       <Navbar />
-      <main id="main-content" className="flex-1">
+      <main id="main-content" className="flex-1 bg-[#000000]">
         <Hero />
         <Features />
         <ProductShowcase />

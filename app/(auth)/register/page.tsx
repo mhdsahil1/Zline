@@ -23,6 +23,9 @@ export default function RegisterPage() {
   }, [status, router]);
 
   const [name, setName] = useState("");
+  const [username, setUsername] = useState("");
+  const [usernameStatus, setUsernameStatus] = useState<"idle" | "checking" | "available" | "unavailable">("idle");
+  const [usernameMsg, setUsernameMsg] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [customAvatar, setCustomAvatar] = useState<string | null>(null);
@@ -31,10 +34,58 @@ export default function RegisterPage() {
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
 
+  useEffect(() => {
+    const cleaned = username.trim().toLowerCase().replace(/^@/, "");
+    if (!cleaned) {
+      setUsernameStatus("idle");
+      setUsernameMsg("");
+      return;
+    }
+
+    if (cleaned.length < 3) {
+      setUsernameStatus("unavailable");
+      setUsernameMsg("Must be at least 3 characters");
+      return;
+    }
+
+    if (!/^[a-z0-9_.]{3,30}$/.test(cleaned)) {
+      setUsernameStatus("unavailable");
+      setUsernameMsg("Only lowercase letters, numbers, _, and .");
+      return;
+    }
+
+    setUsernameStatus("checking");
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/users/username/check?username=${encodeURIComponent(cleaned)}`);
+        const data = await res.json();
+        if (data.available) {
+          setUsernameStatus("available");
+          setUsernameMsg(`@${cleaned} is available!`);
+        } else {
+          setUsernameStatus("unavailable");
+          setUsernameMsg(data.message || "Username is not available");
+        }
+      } catch {
+        setUsernameStatus("idle");
+        setUsernameMsg("");
+      }
+    }, 400);
+
+    return () => clearTimeout(timer);
+  }, [username]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
     setError("");
+
+    const cleanedUsername = username.trim().toLowerCase().replace(/^@/, "");
+    if (!cleanedUsername) {
+      setError("Please choose a username");
+      setLoading(false);
+      return;
+    }
 
     try {
       const res = await fetch("/api/auth/register", {
@@ -44,6 +95,7 @@ export default function RegisterPage() {
         },
         body: JSON.stringify({
           name,
+          username: cleanedUsername,
           email,
           password,
           image: customAvatar || undefined,
@@ -245,6 +297,49 @@ export default function RegisterPage() {
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label
+                  htmlFor="username"
+                  className="block text-sm font-medium text-gray-700 dark:text-gray-300"
+                >
+                  Username <span className="text-xs text-blue-600 dark:text-blue-400 font-normal">(Private discovery handle)</span>
+                </label>
+                {usernameMsg && (
+                  <span
+                    className={`text-xs font-medium ${
+                      usernameStatus === "available"
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : usernameStatus === "checking"
+                        ? "text-gray-400 dark:text-zinc-500"
+                        : "text-red-500 dark:text-red-400"
+                    }`}
+                  >
+                    {usernameMsg}
+                  </span>
+                )}
+              </div>
+              <div className="relative">
+                <span className="absolute inset-y-0 left-0 flex items-center pl-4 text-gray-400 dark:text-zinc-500 font-medium select-none pointer-events-none">
+                  @
+                </span>
+                <input
+                  id="username"
+                  name="username"
+                  type="text"
+                  required
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  className="relative block w-full rounded-xl border-0 py-3 pl-9 pr-4 text-gray-900 ring-1 ring-inset ring-gray-300 placeholder:text-gray-400 focus:z-10 focus:ring-2 focus:ring-inset focus:ring-blue-600 sm:text-sm sm:leading-6 dark:bg-zinc-800 dark:text-white dark:ring-zinc-700"
+                  placeholder="alex_99"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value.toLowerCase().replace(/\s+/g, ""))}
+                />
+              </div>
+              <p className="mt-1 text-[11px] text-gray-500 dark:text-zinc-400">
+                Other users can only find you if they know this exact @username.
+              </p>
             </div>
             <div>
               <label

@@ -4,12 +4,10 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
 import Logo from "@/components/Logo";
-import { Menu, X, ArrowRight, MessageSquare, Shield, Sparkles, Sun, Moon } from "lucide-react";
-import { useTheme } from "@/components/ThemeProvider";
+import { Menu, X, ArrowRight, MessageSquare } from "lucide-react";
 
 export default function Navbar() {
   const { data: session, status } = useSession();
-  const { resolvedTheme, toggleTheme } = useTheme();
   const [scrolled, setScrolled] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -32,8 +30,8 @@ export default function Navbar() {
     <header
       className={`sticky top-0 z-50 w-full transition-all duration-200 ${
         scrolled
-          ? "bg-white/90 dark:bg-[#121010]/90 backdrop-blur-md border-b border-gray-200/80 dark:border-white/10 shadow-xs"
-          : "bg-white/60 dark:bg-[#121010]/60 backdrop-blur-xs border-b border-transparent"
+          ? "bg-[#000000]/95 backdrop-blur-md border-b border-white/10 shadow-xs"
+          : "bg-[#000000] border-b border-transparent"
       }`}
     >
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
@@ -44,16 +42,16 @@ export default function Navbar() {
             className="flex items-center gap-2 group transition-opacity hover:opacity-95 focus-visible:outline-2 focus-visible:outline-blue-600 rounded-lg p-1"
             aria-label="Zline Homepage"
           >
-            <Logo className="h-8 sm:h-9 w-auto" />
+            <Logo className="h-8 sm:h-9 w-auto" forceWhite />
           </Link>
 
           {/* Center: Desktop Navigation Links */}
-          <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-gray-600 dark:text-zinc-300">
+          <nav className="hidden md:flex items-center gap-8 text-sm font-medium text-neutral-300">
             {navLinks.map((link) => (
               <a
                 key={link.name}
                 href={link.href}
-                className="hover:text-blue-600 dark:hover:text-white transition-colors duration-150 py-1"
+                className="hover:text-white transition-colors duration-150 py-1"
               >
                 {link.name}
               </a>
@@ -62,24 +60,9 @@ export default function Navbar() {
 
           {/* Right: Actions */}
           <div className="hidden md:flex items-center gap-3">
-            {/* Theme Toggle Button */}
-            <button
-              type="button"
-              onClick={toggleTheme}
-              className="p-2.5 rounded-xl border border-gray-200 dark:border-zinc-800 text-gray-600 dark:text-zinc-300 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors focus-visible:outline-2 focus-visible:outline-blue-600 cursor-pointer"
-              aria-label={resolvedTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-              title={resolvedTheme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
-            >
-              {resolvedTheme === "dark" ? (
-                <Sun className="w-4 h-4 text-amber-400" />
-              ) : (
-                <Moon className="w-4 h-4 text-gray-700" />
-              )}
-            </button>
-
             {status === "authenticated" ? (
               <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-gray-100 dark:bg-zinc-800 text-xs text-gray-700 dark:text-zinc-200">
+                <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#0a0a0d] border border-white/10 text-xs text-neutral-200">
                   <div className="w-5 h-5 rounded-full bg-blue-600 text-white font-bold flex items-center justify-center text-[10px]">
                     {session?.user?.name?.charAt(0).toUpperCase() || "U"}
                   </div>
@@ -100,7 +83,7 @@ export default function Navbar() {
               <>
                 <Link
                   href="/login"
-                  className="px-4 py-2 text-sm font-medium text-gray-700 dark:text-zinc-200 hover:text-gray-900 dark:hover:text-white transition-colors duration-150 rounded-xl"
+                  className="px-4 py-2 text-sm font-medium text-neutral-300 hover:text-white transition-colors duration-150 rounded-xl"
                 >
                   Log In
                 </Link>
@@ -115,24 +98,12 @@ export default function Navbar() {
             )}
           </div>
 
-          {/* Mobile Right: Theme Toggle & Menu Button */}
+          {/* Mobile Right: Menu Button */}
           <div className="flex md:hidden items-center gap-1.5">
             <button
               type="button"
-              onClick={toggleTheme}
-              className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-gray-600 dark:text-zinc-300 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors"
-              aria-label="Toggle theme"
-            >
-              {resolvedTheme === "dark" ? (
-                <Sun className="w-5 h-5 text-amber-400" />
-              ) : (
-                <Moon className="w-5 h-5 text-gray-700" />
-              )}
-            </button>
-            <button
-              type="button"
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-gray-600 dark:text-zinc-300 hover:bg-gray-100 dark:hover:bg-zinc-800 focus:outline-hidden"
+              className="p-2 min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-neutral-300 hover:bg-white/10 focus:outline-hidden"
               aria-expanded={mobileMenuOpen}
               aria-label="Toggle navigation menu"
             >
@@ -144,21 +115,21 @@ export default function Navbar() {
 
       {/* Mobile Drawer Menu */}
       {mobileMenuOpen && (
-        <div className="md:hidden border-b border-gray-200 dark:border-white/10 bg-white/95 dark:bg-[#121010]/95 backdrop-blur-xl px-4 pt-3 pb-6 space-y-4 animate-in slide-in-from-top-2 duration-150">
+        <div className="md:hidden border-b border-white/10 bg-[#000000]/95 backdrop-blur-xl px-4 pt-3 pb-6 space-y-4 animate-in slide-in-from-top-2 duration-150">
           <nav className="flex flex-col space-y-2">
             {navLinks.map((link) => (
               <a
                 key={link.name}
                 href={link.href}
                 onClick={() => setMobileMenuOpen(false)}
-                className="px-3 py-2.5 rounded-xl text-base font-medium text-gray-700 dark:text-zinc-200 hover:bg-gray-100 dark:hover:bg-zinc-800 transition-colors"
+                className="px-3 py-2.5 rounded-xl text-base font-medium text-neutral-200 hover:bg-white/10 transition-colors"
               >
                 {link.name}
               </a>
             ))}
           </nav>
 
-          <div className="pt-2 border-t border-gray-100 dark:border-zinc-800 flex flex-col gap-2.5">
+          <div className="pt-2 border-t border-white/10 flex flex-col gap-2.5">
             {status === "authenticated" ? (
               <Link
                 href="/chat"
@@ -182,7 +153,7 @@ export default function Navbar() {
                 <Link
                   href="/login"
                   onClick={() => setMobileMenuOpen(false)}
-                  className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl border border-gray-300 dark:border-zinc-700 text-gray-700 dark:text-zinc-200 font-medium text-base hover:bg-gray-50 dark:hover:bg-zinc-800"
+                  className="w-full inline-flex items-center justify-center px-4 py-3 rounded-xl border border-white/15 text-neutral-200 font-medium text-base hover:bg-white/10"
                 >
                   Sign In
                 </Link>

@@ -1,7 +1,7 @@
 # Product Requirements Document (PRD) — Zline
 
 **Product Name:** Zline  
-**Version:** v3.0 (Production Release)  
+**Version:** v4.0 (Production Release)  
 **Author:** Muhammed Sahil  
 **Date:** November 2026  
 **Status:** Approved / Released  
@@ -128,6 +128,12 @@ Zline pairs enterprise-grade **v3.0 Multi-Device End-to-End Encryption (RSA-OAEP
 - **15.2 Chat Typography Scaling:** Selectable font sizes: **Small (12px)**, **Medium (14px)**, **Large (16px)**, **Extra Large (18px)**.
 - **15.3 Contact Density:** Toggles for **Compact**, **Normal**, and **Spacious** chat row heights.
 - **15.4 Theme Switcher:** Animated circular theme transitions between Light and Dark mode using the View Transitions API.
+
+### FR-16: User & Chat Privacy Architecture (v4.0)
+- **16.1 Unique `@username` Handles:** Every user selects an immutable unique handle (`/^[a-z0-9_.]{3,30}$/`) used as their sole public discovery identity.
+- **16.2 Username-Only Discovery:** Strict suppression of email and name searches. Public discovery queries only match `@username` handles, and search projections omit email addresses.
+- **16.3 Message Requests & Acceptance:** 1-to-1 conversations initiate in `status: "pending"`. The recipient must explicitly accept the request before replying or before WebRTC calls can be initiated.
+- **16.4 Call Gatekeeping:** Voice and video calls are disabled while a conversation is in `"pending"` or `"declined"` status, preventing unsolicited audio/video ringing.
 
 ---
 

@@ -25,62 +25,117 @@ export async function GET() {
       .populate("users", "name username image isOnline lastSeen")
       .populate({
         path: "latestMessage",
-        select: "content sender createdAt type isEncrypted encAesKey encAesKeyForSender iv",
+        select:
+          "content sender createdAt type isEncrypted encAesKey encAesKeyForSender iv keyEnvelopes senderDeviceId cryptographicVersion deletedFor deletedForEveryone mediaEncrypted mediaEncryptedMetadata mediaMetadataIv mediaKeyEnvelopes",
       })
       .sort({ updatedAt: -1 })
       .lean();
 
-    // Get unread counts for each chat
+    // Compute accurate per-user unread counts (group-safe via readBy.userId + private lastReadAt + non-expired)
     const chatIds = chats.map((c) => c._id);
-    const unreadCounts = await Message.aggregate([
-      {
-        $match: {
-          chat: { $in: chatIds },
-          sender: { $ne: new mongoose.Types.ObjectId(userId) },
-          status: { $ne: "seen" },
-          deletedFor: { $ne: new mongoose.Types.ObjectId(userId) },
-          deletedForEveryone: { $ne: true },
-        },
-      },
-      { $group: { _id: "$chat", count: { $sum: 1 } } },
-    ]);
+    const userObjectId = new mongoose.Types.ObjectId(userId);
+    const now = new Date();
+
+    const perChatReadCutoffs = chats.map((c: any) => {
+      const rawLastRead = c.lastReadAt;
+      const cutoff =
+        rawLastRead instanceof Map
+          ? rawLastRead.get(userId)
+          : rawLastRead && typeof rawLastRead === "object"
+          ? rawLastRead[userId]
+          : undefined;
+      return cutoff
+        ? { chat: c._id, createdAt: { $gt: new Date(cutoff) } }
+        : { chat: c._id };
+    });
+
+    const unreadCounts =
+      chatIds.length > 0
+        ? await Message.aggregate([
+            {
+              $match: {
+                $and: [
+                  { $or: perChatReadCutoffs },
+                  {
+                    sender: { $ne: userObjectId },
+                    deletedFor: { $ne: userObjectId },
+                    deletedForEveryone: { $ne: true },
+                    "readBy.userId": { $ne: userObjectId },
+                  },
+                  {
+                    $or: [
+                      { expiresAt: { $exists: false } },
+                      { expiresAt: null },
+                      { expiresAt: { $gt: now } },
+                    ],
+                  },
+                ],
+              },
+            },
+            { $group: { _id: "$chat", count: { $sum: 1 } } },
+          ])
+        : [];
 
     const unreadMap = new Map(
       unreadCounts.map((item) => [item._id.toString(), item.count])
     );
 
-    // Build response with chat info
-    const result = chats.map((chat) => {
-      const otherUsers = (chat.users as any[]).filter(
-        (u) => u._id.toString() !== userId
-      );
+    // Build response with chat info (mask latestMessage if user deleted it for themselves)
+    const result = await Promise.all(
+      chats.map(async (chat: any) => {
+        const otherUsers = (chat.users as any[]).filter(
+          (u) => u._id.toString() !== userId
+        );
 
-      return {
-        _id: chat._id,
-        isGroup: chat.isGroup,
-        groupName: chat.groupName,
-        users: chat.users,
-        // For 1-on-1 chats, show the other user's info
-        chatName: chat.isGroup
-          ? chat.groupName
-          : otherUsers[0]?.name || "Unknown",
-        chatImage: chat.isGroup ? null : otherUsers[0]?.image,
-        chatInitial: chat.isGroup
-          ? (chat.groupName || "G").charAt(0).toUpperCase()
-          : (otherUsers[0]?.name || "?").charAt(0).toUpperCase(),
-        isOnline: !chat.isGroup && otherUsers[0]?.isOnline,
-        lastSeen: !chat.isGroup ? otherUsers[0]?.lastSeen : null,
-        otherUser: !chat.isGroup ? otherUsers[0] : null,
-        latestMessage: chat.latestMessage,
-        unreadCount: unreadMap.get(chat._id.toString()) || 0,
-        disappearingTimer: chat.disappearingTimer || 7 * 24 * 60 * 60,
-        status: chat.status || "accepted",
-        requestedBy: chat.requestedBy,
-        isRequest: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() !== userId,
-        isPendingSender: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() === userId,
-        updatedAt: chat.updatedAt,
-      };
-    });
+        let visibleLatest = chat.latestMessage;
+        if (
+          visibleLatest &&
+          Array.isArray(visibleLatest.deletedFor) &&
+          visibleLatest.deletedFor.some((id: any) => id.toString() === userId)
+        ) {
+          visibleLatest = await Message.findOne({
+            chat: chat._id,
+            deletedFor: { $ne: userObjectId },
+            $or: [
+              { expiresAt: { $exists: false } },
+              { expiresAt: null },
+              { expiresAt: { $gt: now } },
+            ],
+          })
+            .select(
+              "content sender createdAt type isEncrypted encAesKey encAesKeyForSender iv keyEnvelopes senderDeviceId cryptographicVersion deletedForEveryone mediaEncrypted mediaEncryptedMetadata mediaMetadataIv mediaKeyEnvelopes"
+            )
+            .sort({ createdAt: -1, _id: -1 })
+            .lean();
+        }
+
+        return {
+          _id: chat._id,
+          isGroup: chat.isGroup,
+          groupName: chat.groupName,
+          users: chat.users,
+          // For 1-on-1 chats, show the other user's info
+          chatName: chat.isGroup
+            ? chat.groupName
+            : otherUsers[0]?.name || "Unknown",
+          chatImage: chat.isGroup ? null : otherUsers[0]?.image,
+          chatInitial: chat.isGroup
+            ? (chat.groupName || "G").charAt(0).toUpperCase()
+            : (otherUsers[0]?.name || "?").charAt(0).toUpperCase(),
+          isOnline: !chat.isGroup && otherUsers[0]?.isOnline,
+          lastSeen: !chat.isGroup ? otherUsers[0]?.lastSeen : null,
+          otherUser: !chat.isGroup ? otherUsers[0] : null,
+          latestMessage: visibleLatest,
+          unreadCount: unreadMap.get(chat._id.toString()) || 0,
+          disappearingTimer: chat.disappearingTimer || 7 * 24 * 60 * 60,
+          status: chat.status || "accepted",
+          requestedBy: chat.requestedBy,
+          isRequest: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() !== userId,
+          isPendingSender: !chat.isGroup && chat.status === "pending" && chat.requestedBy?.toString() === userId,
+          updatedAt: chat.updatedAt,
+        };
+      })
+    );
 
     return NextResponse.json(result, { status: 200 });
   } catch (error) {

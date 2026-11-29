@@ -18,7 +18,7 @@ export default function Features() {
     {
       icon: MessageSquare,
       iconColor: "text-blue-500",
-      bgColor: "bg-blue-50 dark:bg-blue-950/30 border-blue-200/60 dark:border-blue-900/40",
+      bgColor: "bg-blue-950/30 border-blue-500/20",
       title: "Real-Time Messaging",
       tagline: "Instantaneous delivery with zero lag",
       description:
@@ -28,7 +28,7 @@ export default function Features() {
     {
       icon: ShieldCheck,
       iconColor: "text-emerald-500",
-      bgColor: "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200/60 dark:border-emerald-900/40",
+      bgColor: "bg-emerald-950/30 border-emerald-500/20",
       title: "End-to-End Encryption",
       tagline: "Your conversations stay private",
       description:
@@ -38,7 +38,7 @@ export default function Features() {
     {
       icon: Video,
       iconColor: "text-purple-500",
-      bgColor: "bg-purple-50 dark:bg-purple-950/30 border-purple-200/60 dark:border-purple-900/40",
+      bgColor: "bg-purple-950/30 border-purple-500/20",
       title: "Voice & Video Calling",
       tagline: "Direct WebRTC audio and video streams",
       description:
@@ -48,7 +48,7 @@ export default function Features() {
     {
       icon: FileUp,
       iconColor: "text-amber-500",
-      bgColor: "bg-amber-50 dark:bg-amber-950/30 border-amber-200/60 dark:border-amber-900/40",
+      bgColor: "bg-amber-950/30 border-amber-500/20",
       title: "File & Media Sharing",
       tagline: "Transfer photos, documents, and audio",
       description:
@@ -58,7 +58,7 @@ export default function Features() {
     {
       icon: Edit3,
       iconColor: "text-rose-500",
-      bgColor: "bg-rose-50 dark:bg-rose-950/30 border-rose-200/60 dark:border-rose-900/40",
+      bgColor: "bg-rose-950/30 border-rose-500/20",
       title: "Message Control & Pinning",
       tagline: "Full ownership of your conversations",
       description:
@@ -68,7 +68,7 @@ export default function Features() {
     {
       icon: Smile,
       iconColor: "text-indigo-500",
-      bgColor: "bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200/60 dark:border-indigo-900/40",
+      bgColor: "bg-indigo-950/30 border-indigo-500/20",
       title: "Reactions & Voice Notes",
       tagline: "Express yourself beyond plain text",
       description:
@@ -78,17 +78,17 @@ export default function Features() {
   ];
 
   return (
-    <section id="features" className="py-20 md:py-32 bg-gray-50/50 dark:bg-[#151212] border-t border-b border-gray-200/80 dark:border-white/5">
+    <section id="features" className="py-20 md:py-32 bg-[#000000] border-t border-b border-white/10">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         {/* Section Heading */}
         <div className="text-center max-w-3xl mx-auto space-y-4 mb-16 md:mb-24">
-          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-100/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 text-xs font-semibold tracking-wide uppercase">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#0a0a0d] border border-white/10 text-blue-400 text-xs font-semibold tracking-wide uppercase">
             Product Capabilities
           </div>
-          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-gray-900 dark:text-white tracking-tight">
+          <h2 className="text-3xl sm:text-4xl md:text-5xl font-extrabold text-white tracking-tight">
             Engineered for Fast, Private Communication
           </h2>
-          <p className="text-base sm:text-lg text-gray-600 dark:text-zinc-400 max-w-2xl mx-auto leading-relaxed">
+          <p className="text-base sm:text-lg text-neutral-400 max-w-2xl mx-auto leading-relaxed">
             Every feature in Zline is carefully crafted to deliver speed, security, and human connection without unnecessary bloat.
           </p>
         </div>
@@ -100,7 +100,7 @@ export default function Features() {
             return (
               <div
                 key={feature.title}
-                className="group relative bg-white dark:bg-[#1a1717] rounded-2xl p-6 sm:p-8 border border-gray-200/80 dark:border-white/10 hover:border-blue-500/50 dark:hover:border-blue-500/50 shadow-xs hover:shadow-xl transition-all duration-200 flex flex-col justify-between"
+                className="group relative bg-[#070709] rounded-2xl p-6 sm:p-8 border border-white/10 hover:border-blue-500/50 shadow-xs hover:shadow-xl transition-all duration-200 flex flex-col justify-between"
               >
                 <div>
                   {/* Icon */}
@@ -109,23 +109,23 @@ export default function Features() {
                   </div>
 
                   {/* Title & Tagline */}
-                  <h3 className="text-xl font-bold text-gray-900 dark:text-white mb-1.5 group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+                  <h3 className="text-xl font-bold text-white mb-1.5 group-hover:text-blue-400 transition-colors">
                     {feature.title}
                   </h3>
-                  <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 uppercase tracking-wider mb-3">
+                  <p className="text-xs font-semibold text-blue-400 uppercase tracking-wider mb-3">
                     {feature.tagline}
                   </p>
 
                   {/* Description */}
-                  <p className="text-sm text-gray-600 dark:text-zinc-400 leading-relaxed mb-6">
+                  <p className="text-sm text-neutral-400 leading-relaxed mb-6">
                     {feature.description}
                   </p>
                 </div>
 
                 {/* Highlights List */}
-                <div className="pt-4 border-t border-gray-100 dark:border-zinc-800 space-y-2">
+                <div className="pt-4 border-t border-white/10 space-y-2">
                   {feature.highlights.map((item, idx) => (
-                    <div key={idx} className="flex items-center gap-2 text-xs text-gray-700 dark:text-zinc-300">
+                    <div key={idx} className="flex items-center gap-2 text-xs text-neutral-300">
                       <div className="w-1.5 h-1.5 rounded-full bg-blue-600 flex-shrink-0" />
                       <span>{item}</span>
                     </div>

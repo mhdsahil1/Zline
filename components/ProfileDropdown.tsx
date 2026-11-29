@@ -19,6 +19,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  MoonStar,
   Plus,
   Settings,
   Sun,
@@ -51,6 +52,7 @@ export interface Account {
   id: string;
   name: string;
   email: string;
+  username?: string | null;
   image?: string | null;
   /** Shown in the avatar. Defaults to the first letters of `name`. */
   initials?: string;
@@ -59,7 +61,7 @@ export interface Account {
 }
 
 export type AccountStatus = "online" | "away" | "busy";
-export type AccountTheme = "light" | "dark" | "system";
+export type AccountTheme = "light" | "dark" | "midnight" | "system";
 
 export interface ProfileMenuItem {
   label: string;
@@ -131,6 +133,7 @@ const STATUSES: {
 const THEMES = [
   { id: "light", label: "Light", Icon: Sun },
   { id: "dark", label: "Dark", Icon: Moon },
+  { id: "midnight", label: "Complete Dark", Icon: MoonStar },
   { id: "system", label: "System", Icon: Monitor },
 ] as const;
 
@@ -343,6 +346,11 @@ function Identity({
         >
           {account.name}
         </motion.span>
+        {account.username && (
+          <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 leading-3 truncate">
+            @{account.username}
+          </span>
+        )}
         <motion.span
           className={cn(
             "relative z-20 block truncate text-xs text-zinc-500 leading-4 dark:text-zinc-400",
@@ -547,13 +555,14 @@ function ThemeRow({
             <button
               aria-checked={checked}
               aria-label={label}
-              className="relative grid h-7 w-9 place-items-center rounded-lg text-zinc-500 outline-none transition-colors duration-150 hover:text-zinc-800 focus-visible:ring-2 focus-visible:ring-zinc-400 aria-checked:text-zinc-900 dark:text-zinc-400 dark:aria-checked:text-zinc-50 dark:hover:text-zinc-200"
+              className="relative grid h-7 w-8 place-items-center rounded-lg text-zinc-500 outline-none transition-colors duration-150 hover:text-zinc-800 focus-visible:ring-2 focus-visible:ring-zinc-400 aria-checked:text-zinc-900 dark:text-zinc-400 dark:aria-checked:text-zinc-50 dark:hover:text-zinc-200"
               data-menu-item=""
               data-row="theme"
               key={id}
               onClick={() => onChange(id)}
               role="menuitemradio"
               tabIndex={-1}
+              title={label}
               type="button"
             >
               {checked ? (

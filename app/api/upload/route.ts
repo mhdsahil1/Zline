@@ -1,50 +1,20 @@
-import { NextResponse } from "next/dist/server/web/spec-extension/response";
+import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 
-const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50MB limit
-
-export async function POST(req: Request) {
-  try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user?.id) {
-      return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
-    }
-
-    const formData = await req.formData();
-    const file = formData.get("file") as File | null;
-
-    if (!file) {
-      return NextResponse.json({ message: "No file provided" }, { status: 400 });
-    }
-
-    if (file.size > MAX_FILE_BYTES) {
-      return NextResponse.json(
-        { message: `File too large. Maximum size is 50MB (your file: ${(file.size / (1024 * 1024)).toFixed(1)}MB).` },
-        { status: 413 }
-      );
-    }
-
-    // Convert file to Base64 data URL
-    const bytes = await file.arrayBuffer();
-    const buffer = Buffer.from(bytes);
-    const base64 = buffer.toString("base64");
-    const dataUrl = `data:${file.type};base64,${base64}`;
-
-    // Determine message type from MIME
-    let type: "image" | "voice" | "file" = "file";
-    if (file.type.startsWith("image/")) type = "image";
-    else if (file.type.startsWith("audio/")) type = "voice";
-
-    return NextResponse.json({
-      fileUrl: dataUrl,
-      fileName: file.name,
-      fileSize: file.size,
-      mimeType: file.type,
-      type,
-    }, { status: 200 });
-  } catch (error) {
-    console.error("Upload error:", error);
-    return NextResponse.json({ message: "Upload failed" }, { status: 500 });
+// Deprecated in Phase 3: Plaintext Base64 media uploads into MongoDB are disabled.
+// Clients must encrypt media client-side and upload via /api/media/upload/* endpoints.
+export async function POST() {
+  const session = await getServerSession(authOptions);
+  if (!session?.user?.id) {
+    return NextResponse.json({ message: "Unauthorized" }, { status: 401 });
   }
+
+  return NextResponse.json(
+    {
+      message:
+        "Plaintext Base64 uploads are disabled. Encrypt media client-side and use /api/media/upload/init.",
+    },
+    { status: 410 }
+  );
 }

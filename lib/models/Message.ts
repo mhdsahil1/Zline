@@ -37,6 +37,19 @@ export interface IMessage extends Document {
   fileUrl?: string;
   fileName?: string;
   fileSize?: number;
+  mediaId?: string;
+  mediaObjectKey?: string;
+  mediaThumbnailObjectKey?: string;
+  mediaEncrypted?: boolean;
+  mediaSize?: number;
+  mediaIv?: string;
+  mediaThumbnailIv?: string;
+  mediaChunkSize?: number;
+  mediaChunkCount?: number;
+  mediaEncryptedMetadata?: string;
+  mediaMetadataIv?: string;
+  mediaKeyEnvelopes?: IKeyEnvelope[];
+  mediaCryptoVersion?: string;
   voiceDuration?: number;
   poll?: IPoll;
   replyTo?: mongoose.Types.ObjectId;
@@ -52,6 +65,7 @@ export interface IMessage extends Document {
   keyEnvelopes?: IKeyEnvelope[];
   senderDeviceId?: string;
   cryptographicVersion?: string;
+  clientMessageId?: string;
   expiresAt?: Date;
   createdAt: Date;
   updatedAt: Date;
@@ -118,6 +132,19 @@ const messageSchema = new Schema<IMessage>(
     fileUrl: { type: String },
     fileName: { type: String },
     fileSize: { type: Number },
+    mediaId: { type: String, index: true },
+    mediaObjectKey: { type: String },
+    mediaThumbnailObjectKey: { type: String },
+    mediaEncrypted: { type: Boolean, default: false },
+    mediaSize: { type: Number },
+    mediaIv: { type: String },
+    mediaThumbnailIv: { type: String },
+    mediaChunkSize: { type: Number },
+    mediaChunkCount: { type: Number },
+    mediaEncryptedMetadata: { type: String },
+    mediaMetadataIv: { type: String },
+    mediaKeyEnvelopes: [keyEnvelopeSchema],
+    mediaCryptoVersion: { type: String },
     voiceDuration: { type: Number },
     poll: pollSchema,
     replyTo: { type: Schema.Types.ObjectId, ref: "Message" },
@@ -133,11 +160,25 @@ const messageSchema = new Schema<IMessage>(
     keyEnvelopes: [keyEnvelopeSchema],
     senderDeviceId: { type: String },
     cryptographicVersion: { type: String, default: "3.0" },
+    clientMessageId: { type: String },
     // TTL index: MongoDB auto-deletes the document when expiresAt is reached.
     // Only set on media messages (image, file, voice). Text/poll messages never expire.
     expiresAt: { type: Date, index: { expires: 0 } },
   },
   { timestamps: true }
+);
+
+// Query & pagination indexes
+messageSchema.index({ chat: 1, createdAt: -1, _id: -1 });
+messageSchema.index({ chat: 1, updatedAt: 1 });
+messageSchema.index({ chat: 1, sender: 1, status: 1 });
+// Idempotency guarantee for offline outbound message retries (only indexes docs with string clientMessageId)
+messageSchema.index(
+  { chat: 1, sender: 1, clientMessageId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { clientMessageId: { $type: "string" } },
+  }
 );
 
 export const Message: Model<IMessage> = mongoose.models.Message || mongoose.model<IMessage>("Message", messageSchema);
