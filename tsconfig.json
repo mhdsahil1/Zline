@@ -38,7 +38,7 @@
   ],
   "exclude": [
     "node_modules",
-    "socket-server/node_modules",
-    "socket-server/dist"
+    "scripts",
+    "socket-server"
   ]
 }
